@@ -1,0 +1,5 @@
+[core]
+    autostage = true
+    remote = nas
+['remote "nas"']
+    url = ssh://acouser@10.8.1.28:22/mnt/geospatial/Working/Taylor/dvc_store

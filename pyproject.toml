@@ -1,0 +1,40 @@
+[project]
+name = "kelpexplorerhexagons"
+version = "0.1.0"
+description = "Open-source kelp raster aggregation into the Kelp Explorer hexagon grids."
+requires-python = ">=3.14"
+dependencies = [
+    "dask[array]>=2026.7.1",
+    "dvc[ssh]>=3.67.1",
+    "geopandas>=1.1.4",
+    "jupyterlab>=4.6.2",
+    "matplotlib>=3.11.1",
+    "numpy>=2.5.1",
+    "pandas>=3.0.5",
+    "polars>=1.43.1",
+    "pyogrio>=0.13.0",
+    "rasterio>=1.5.0",
+    "rioxarray>=0.23.0",
+    "shapely>=2.1.2",
+    "xarray>=2026.7.0",
+]
+
+[dependency-groups]
+dev = [
+    "prek>=0.4.11",
+    "pytest>=9.1.1",
+    "ruff>=0.16.1",
+]
+
+[project.scripts]
+kelp-hex = "kelp_hexagons.cli:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/kelp_hexagons"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
