@@ -130,3 +130,103 @@ def test_raster_not_overlapping_zones_is_empty(tmp_path, zones):
         transform=far_away,
     )
     assert zonal_stats(path, zones, block=4).is_empty()
+
+
+def test_stack_stats_matches_the_written_composite(tmp_path, base_percent, zones):
+    """Streaming the stack must equal compositing it, then running zonal stats.
+
+    This is the guarantee that lets large sensors skip the composite entirely.
+    """
+    from kelp_hexagons.composite import mean_composite
+    from kelp_hexagons.grid import Grid
+    from kelp_hexagons.zonal import zonal_stack_stats
+
+    rng = np.random.default_rng(11)
+    paths = []
+    for index in range(5):
+        values = base_percent.copy()
+        # Punch different nodata holes in each layer so the per-pixel means
+        # average over different numbers of observations.
+        holes = rng.random(values.shape) < 0.25
+        values[holes] = -128
+        paths.append(
+            write_raster(
+                tmp_path / f"layer{index}.tif", values, nodata=-128, dtype="int16"
+            )
+        )
+
+    grid = Grid.union(paths)
+    composited = mean_composite(paths, grid, tmp_path / "mean.tif")
+
+    for value_fn in (None, positive):
+        expected = as_dict(zonal_stats(composited, zones, value_fn=value_fn, block=6))
+        actual = as_dict(
+            zonal_stack_stats(paths, zones, grid, value_fn=value_fn, block=6, batch=2)
+        )
+        assert actual == expected
+
+
+def test_stack_stats_matches_after_fractional_scaling(tmp_path, base_percent, zones):
+    """Scaling and truncation must agree between the two routes."""
+    from kelp_hexagons.composite import mean_composite
+    from kelp_hexagons.grid import Grid
+    from kelp_hexagons.zonal import zonal_stack_stats
+
+    rng = np.random.default_rng(12)
+    paths = []
+    for index in range(4):
+        # Fractions with awkward decimals, so truncation actually bites.
+        values = (base_percent / 100.0) + rng.normal(0, 0.004, base_percent.shape)
+        values = values.astype("float32")
+        values[rng.random(values.shape) < 0.2] = -9999.0
+        paths.append(
+            write_raster(
+                tmp_path / f"frac{index}.tif", values, nodata=-9999.0, dtype="float32"
+            )
+        )
+
+    grid = Grid.union(paths)
+    composited = mean_composite(paths, grid, tmp_path / "mean.tif", scale=100.0)
+
+    expected = as_dict(zonal_stats(composited, zones, value_fn=positive, block=5))
+    actual = as_dict(
+        zonal_stack_stats(
+            paths, zones, grid, scale=100.0, value_fn=positive, block=5, batch=3
+        )
+    )
+    assert actual == expected
+
+
+def test_stack_stats_spans_disjoint_regional_tiles(tmp_path, zones):
+    """Regional tiles that do not overlap still average correctly per pixel."""
+    from affine import Affine
+    from conftest import ORIGIN_X, ORIGIN_Y, RES, SIZE
+
+    from kelp_hexagons.composite import mean_composite
+    from kelp_hexagons.grid import Grid
+    from kelp_hexagons.zonal import zonal_stack_stats
+
+    paths = []
+    for index, (cols, value) in enumerate(
+        ((slice(0, 10), 40.0), (slice(10, 20), 70.0))
+    ):
+        transform = Affine(RES, 0.0, ORIGIN_X + cols.start * RES, 0.0, -RES, ORIGIN_Y)
+        paths.append(
+            write_raster(
+                tmp_path / f"region{index}.tif",
+                np.full((SIZE, 10), value, dtype=np.int16),
+                nodata=-128,
+                dtype="int16",
+                transform=transform,
+            )
+        )
+
+    grid = Grid.union(paths)
+    composited = mean_composite(paths, grid, tmp_path / "mean.tif")
+
+    expected = as_dict(zonal_stats(composited, zones, block=7))
+    actual = as_dict(zonal_stack_stats(paths, zones, grid, block=7, batch=2))
+    assert actual == expected
+    # Zone A sits entirely in region 0, zone B entirely in region 1.
+    assert actual["A"] == (100, 40.0 * 100)
+    assert actual["B"] == (100, 70.0 * 100)

@@ -26,6 +26,11 @@ log = logging.getLogger(__name__)
 #: Nodata written to the derived integer rasters.
 INT_NODATA = -32768
 
+#: Range the derived rasters are clipped to. Shared with the streaming zonal
+#: path so both routes truncate identically.
+INT16_MIN = np.iinfo(np.int16).min + 1
+INT16_MAX = np.iinfo(np.int16).max
+
 #: Default dask chunk size (pixels) for composite reads and writes.
 DEFAULT_CHUNK = 1024
 
@@ -175,7 +180,7 @@ def max_composite(
 def _to_int16(values: xr.DataArray) -> xr.DataArray:
     """Truncate toward zero and cast to int16, matching ``arcpy.sa.Int``."""
     truncated = xr.apply_ufunc(np.trunc, values, dask="allowed")
-    clipped = truncated.clip(np.iinfo(np.int16).min + 1, np.iinfo(np.int16).max)
+    clipped = truncated.clip(INT16_MIN, INT16_MAX)
     return clipped.fillna(INT_NODATA).astype("int16")
 
 

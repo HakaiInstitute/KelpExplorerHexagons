@@ -11,6 +11,8 @@ bounded regardless of raster size.
 import logging
 from collections import defaultdict
 from collections.abc import Callable, Iterator, Sequence
+from contextlib import ExitStack
+from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
@@ -19,9 +21,13 @@ import rasterio
 from dask.base import compute
 from dask.delayed import delayed
 from rasterio import features, windows
+from rasterio.enums import Resampling
+from rasterio.vrt import WarpedVRT
 from rasterio.windows import Window
 from shapely import box
 
+from kelp_hexagons.composite import INT16_MAX, INT16_MIN
+from kelp_hexagons.grid import Grid
 from kelp_hexagons.hexagons import Zones
 from kelp_hexagons.rasters import effective_nodata, select_band
 
@@ -45,6 +51,82 @@ def positive(values: np.ndarray) -> np.ndarray:
 def observed(values: np.ndarray) -> np.ndarray:
     """1 where a pixel carries a real observation (``Con(raster, 1, 0, "VALUE>=0")``)."""
     return values >= 0
+
+
+def zonal_stack_stats(
+    paths: list[Path],
+    zones: Zones,
+    grid: Grid,
+    *,
+    scale: float = 1.0,
+    value_fn: ValueFn | None = None,
+    force_nodata: float | None = None,
+    preferred_band: str | None = None,
+    block: int = DEFAULT_BLOCK,
+    batch: int = DEFAULT_BATCH,
+    workers: int | None = None,
+) -> pl.DataFrame:
+    """Per-zone ``count`` and ``sum`` over the *mean* of a raster stack.
+
+    Equivalent to compositing ``paths`` with :func:`composite.mean_composite` and
+    running :func:`zonal_stats` on the result, but the composite is never
+    materialised - each tile is averaged in memory and consumed immediately.
+
+    This is what makes sensors like Planet tractable: their regional rasters span
+    the whole coast, so a single composite would be tens of gigapixels, while the
+    hexagons touch only a few percent of that extent. Tiles that miss every
+    hexagon, or every raster, are skipped outright.
+
+    Values are scaled and truncated to int16 exactly as the written composite is,
+    so both routes agree pixel for pixel.
+    """
+    if not paths:
+        raise ValueError("Cannot compute stack statistics without any rasters")
+
+    geometries, tree = zones.for_crs(grid.crs)
+    sources = _stack_sources(paths, preferred_band, force_nodata)
+
+    tiles = list(_tiles(grid.width, grid.height, block))
+    candidates = _candidates_per_tile(tiles, grid.transform, tree)
+
+    jobs = []
+    for tile_index, zone_indices in candidates.items():
+        window = tiles[tile_index]
+        tile_bounds = windows.bounds(window, grid.transform)
+        overlapping = [
+            index
+            for index, source in enumerate(sources)
+            if _intersects(tile_bounds, source.bounds)
+        ]
+        if overlapping:
+            jobs.append((window, zone_indices, overlapping))
+
+    n_zones = len(zones)
+    if not jobs:
+        log.warning("No hexagon overlaps any of the %d rasters", len(paths))
+        return _empty_frame(zones)
+
+    log.info(
+        "Streaming %d of %d tiles that hold both hexagons and data",
+        len(jobs),
+        len(tiles),
+    )
+
+    batches = [jobs[i : i + batch] for i in range(0, len(jobs), batch)]
+    tasks = [
+        delayed(_accumulate_stack)(
+            sources, value_fn, geometries, n_zones, grid, scale, chunk
+        )
+        for chunk in batches
+    ]
+    ((counts, sums),) = compute(
+        _tree_reduce(tasks), scheduler="threads", num_workers=workers
+    )
+
+    frame = pl.DataFrame(
+        {zones.id_field: zones.ids, "count": counts[1:], "sum": sums[1:]}
+    )
+    return frame.filter(pl.col("count") > 0)
 
 
 def zonal_stats(
@@ -178,6 +260,135 @@ def _accumulate(
 
             flat_zones = zone_ids[valid]
             flat_values = values[valid]
+            weights = flat_values if value_fn is None else value_fn(flat_values)
+            counts += np.bincount(flat_zones, minlength=n_zones + 1)
+            sums += np.bincount(
+                flat_zones,
+                weights=np.asarray(weights, dtype=np.float64),
+                minlength=n_zones + 1,
+            )
+
+    return counts, sums
+
+
+@dataclass(frozen=True)
+class _StackSource:
+    """One raster of a stack, with the metadata needed to read it repeatedly."""
+
+    path: Path
+    bounds: tuple[float, float, float, float]
+    band: int
+    nodata: float | None
+
+
+def _stack_sources(
+    paths: list[Path], preferred_band: str | None, force_nodata: float | None
+) -> list[_StackSource]:
+    """Read each raster's header once, up front."""
+    sources = []
+    for path in paths:
+        with rasterio.open(path) as src:
+            sources.append(
+                _StackSource(
+                    path=Path(path),
+                    bounds=tuple(src.bounds),
+                    band=select_band(src, preferred_band),
+                    nodata=effective_nodata(src, force_nodata),
+                )
+            )
+    return sources
+
+
+def _intersects(
+    a: tuple[float, float, float, float], b: tuple[float, float, float, float]
+) -> bool:
+    """True when two (left, bottom, right, top) boxes overlap."""
+    return a[0] < b[2] and b[0] < a[2] and a[1] < b[3] and b[1] < a[3]
+
+
+def _accumulate_stack(
+    sources: Sequence[_StackSource],
+    value_fn: ValueFn | None,
+    geometries: np.ndarray,
+    n_zones: int,
+    grid: Grid,
+    scale: float,
+    jobs: Sequence[tuple[Window, np.ndarray, list[int]]],
+) -> tuple[np.ndarray, np.ndarray]:
+    """Average a raster stack tile by tile and accumulate it per zone."""
+    counts = np.zeros(n_zones + 1, dtype=np.int64)
+    sums = np.zeros(n_zones + 1, dtype=np.float64)
+
+    with ExitStack() as stack:
+        readers: dict[int, WarpedVRT] = {}
+
+        def reader(index: int) -> WarpedVRT:
+            """Open a source onto the analysis grid, once per task."""
+            vrt = readers.get(index)
+            if vrt is None:
+                source = sources[index]
+                dataset = stack.enter_context(rasterio.open(source.path))
+                vrt = stack.enter_context(
+                    WarpedVRT(
+                        dataset,
+                        crs=grid.crs,
+                        transform=grid.transform,
+                        width=grid.width,
+                        height=grid.height,
+                        resampling=Resampling.nearest,
+                        src_nodata=source.nodata,
+                        nodata=source.nodata,
+                    )
+                )
+                readers[index] = vrt
+            return vrt
+
+        for window, zone_indices, source_indices in jobs:
+            zone_ids = np.asarray(
+                features.rasterize(
+                    ((geometries[i], int(i) + 1) for i in zone_indices),
+                    out_shape=(int(window.height), int(window.width)),
+                    transform=windows.transform(window, grid.transform),
+                    fill=0,
+                    dtype="int32",
+                    all_touched=False,
+                )
+            )
+            in_zone = zone_ids > 0
+            if not in_zone.any():
+                continue
+
+            total: np.ndarray | None = None
+            count: np.ndarray | None = None
+            for index in source_indices:
+                source = sources[index]
+                values = reader(index).read(source.band, window=window)
+                values = values.astype("float32")
+                valid = np.isfinite(values)
+                if source.nodata is not None:
+                    valid &= values != np.float32(source.nodata)
+                contribution = np.where(valid, values, np.float32(0))
+                total = contribution if total is None else total + contribution
+                count = valid.astype(np.int32) if count is None else count + valid
+
+            if total is None or count is None:
+                continue
+            selected = in_zone & (count > 0)
+            if not selected.any():
+                continue
+
+            # float32 / int32 promotes to float64, matching mean_composite, so
+            # the truncation below lands on the same integers either way.
+            mean = np.divide(
+                total,
+                count,
+                out=np.full(total.shape, np.nan, dtype=np.float64),
+                where=count > 0,
+            )
+            values = np.clip(np.trunc(mean * scale), INT16_MIN, INT16_MAX)
+
+            flat_zones = zone_ids[selected]
+            flat_values = values[selected]
             weights = flat_values if value_fn is None else value_fn(flat_values)
             counts += np.bincount(flat_zones, minlength=n_zones + 1)
             sums += np.bincount(

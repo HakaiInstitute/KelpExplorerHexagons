@@ -5,9 +5,13 @@ import logging
 import sys
 from pathlib import Path
 
+import rasterio
+from rasterio.errors import RasterioIOError
+
 from kelp_hexagons import rasters
 from kelp_hexagons.config import load_config, sensor_names
-from kelp_hexagons.pipeline import RunOptions, run
+from kelp_hexagons.grid import Grid
+from kelp_hexagons.pipeline import MAX_COMPOSITE_PIXELS, RunOptions, run
 from kelp_hexagons.preprocess import extract_band
 
 DEFAULT_CONFIG = Path("sensors.toml")
@@ -51,6 +55,16 @@ def build_parser() -> argparse.ArgumentParser:
         "--reuse-max-kelp-count",
         action="store_true",
         help="Take maxKelpCount from the hexagon layer instead of recomputing it.",
+    )
+    run_parser.add_argument(
+        "--composite",
+        choices=["auto", "always", "never"],
+        default="auto",
+        help=(
+            "Write the mean composite to disk. 'auto' skips it when the union "
+            "grid is too large (e.g. Planet's regional stack). maxKelpCount is "
+            "the same either way."
+        ),
     )
     run_parser.add_argument(
         "--block", type=int, default=1024, help="Zonal statistics tile size in pixels."
@@ -134,6 +148,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
         reuse_intermediates=not args.overwrite,
         reuse_max_kelp_count=args.reuse_max_kelp_count,
         annual_max_dir=args.annual_max_dir,
+        composite=args.composite,
     )
     run(config, options)
     return 0
@@ -167,8 +182,50 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
             year = rasters.extract_year(path.name)
             quarter = rasters.extract_year_quarter(path.name)
             stamp = f"{quarter[0]} {quarter[1]}" if quarter else f"{year}"
-            print(f"  {path.name}  ->  {stamp}")
+            print(f"  {path.name}  ->  {stamp}{_grid_summary(path)}")
+
+    _report_union_grid(config)
     return 0
+
+
+def _grid_summary(path: Path) -> str:
+    """CRS, size and pixel size of one raster, for the inspect listing."""
+    try:
+        with rasterio.open(path) as src:
+            epsg = src.crs.to_epsg() if src.crs else None
+            crs = f"EPSG:{epsg}" if epsg else str(src.crs)
+            return (
+                f"  [{crs}, {src.width}x{src.height}, "
+                f"{abs(src.transform.a):g} m, nodata={src.nodata}]"
+            )
+    except RasterioIOError as error:  # pragma: no cover - unreadable input
+        return f"  [unreadable: {error}]"
+
+
+def _report_union_grid(config) -> None:
+    """Report the combined analysis grid, and whether it can be written out."""
+    if not config.quarterly_dir.exists():
+        return
+    paths = rasters.list_rasters(config.quarterly_dir, config.file_pattern)
+    if not paths:
+        return
+
+    print("\nanalysis grid (union of the source rasters):")
+    try:
+        grid = Grid.union(paths)
+    except ValueError as error:
+        print(f"  cannot be built: {error}")
+        return
+
+    pixels = grid.width * grid.height
+    print(f"  {grid.width} x {grid.height} px = {pixels / 1e9:.1f} Gpx, {grid.crs}")
+    if pixels > MAX_COMPOSITE_PIXELS:
+        print(
+            f"  too large to write as one composite (~{pixels * 2 / 1e9:.0f} GB "
+            f"as int16); maxKelpCount will be streamed from the source rasters."
+        )
+    else:
+        print(f"  mean composite would be ~{pixels * 2 / 1e9:.1f} GB as int16.")
 
 
 def _cmd_extract_band(args: argparse.Namespace) -> int:

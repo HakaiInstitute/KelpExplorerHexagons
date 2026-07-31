@@ -299,3 +299,66 @@ def _box_from_pixels(row_start, row_stop, col_start, col_stop):
         ORIGIN_X + col_stop * RES,
         ORIGIN_Y - row_start * RES,
     )
+
+
+def test_skipping_the_composite_changes_nothing(hex_path, tmp_path, planet_dir):
+    """A run that streams maxKelpCount must match one that writes the composite.
+
+    This is what makes Planet's regional stack workable: its union grid spans
+    the whole coast and cannot be written as a single raster.
+    """
+    written = build_config(
+        "planet",
+        hex_path,
+        tmp_path / "written",
+        quarterly_dir=str(planet_dir),
+        annual_dir=str(planet_dir),
+    )
+    streamed = build_config(
+        "planet",
+        hex_path,
+        tmp_path / "streamed",
+        quarterly_dir=str(planet_dir),
+        annual_dir=str(planet_dir),
+    )
+
+    with_composite = run(
+        written, RunOptions(block=8, chunk=8, workers=2, composite="always")
+    )
+    without = run(streamed, RunOptions(block=8, chunk=8, workers=2, composite="never"))
+
+    assert with_composite.mean_raster is not None
+    assert without.mean_raster is None
+    assert not streamed.mean_raster_path.exists()
+
+    assert with_composite.max_kelp.sort("GRID_ID").equals(
+        without.max_kelp.sort("GRID_ID")
+    )
+    assert annual_lookup(with_composite.annual) == annual_lookup(without.annual)
+    assert pass_lookup(with_composite.pass_fail) == pass_lookup(without.pass_fail)
+
+
+def test_auto_skips_the_composite_for_oversized_grids(hex_path, tmp_path, planet_dir):
+    """'auto' must base its decision on the union grid size."""
+    import kelp_hexagons.pipeline as pipeline_module
+
+    config = build_config(
+        "planet",
+        hex_path,
+        tmp_path,
+        quarterly_dir=str(planet_dir),
+        annual_dir=str(planet_dir),
+    )
+    # The synthetic grid is tiny, so lower the ceiling instead of building a
+    # gigapixel fixture.
+    original = pipeline_module.MAX_COMPOSITE_PIXELS
+    pipeline_module.MAX_COMPOSITE_PIXELS = 10
+    try:
+        result = run(config, RunOptions(block=8, chunk=8, composite="auto"))
+    finally:
+        pipeline_module.MAX_COMPOSITE_PIXELS = original
+
+    assert result.mean_raster is None
+    assert not config.mean_raster_path.exists()
+    counts = dict(zip(result.max_kelp["GRID_ID"], result.max_kelp["maxKelpCount"]))
+    assert counts == {"A": 100, "B": 80, "C": 50, "D": 0}

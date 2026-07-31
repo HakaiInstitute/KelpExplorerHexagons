@@ -43,6 +43,11 @@ ANNUAL_COLUMN_PREFIX = "nKelp_Sum_"
 #: Name given to derived Landsat annual-maximum rasters.
 ANNUAL_MAX_TEMPLATE = "BritishColumbia_LSmerged_{year}_annual.tif"
 
+#: Above this many pixels, "auto" stops writing the mean composite to disk and
+#: streams maxKelpCount instead. Landsat over BC is ~0.7 Gpx and stays on disk;
+#: Planet's regional stack spans ~67 Gpx (134 GB) and must be streamed.
+MAX_COMPOSITE_PIXELS = 2_000_000_000
+
 
 @dataclass
 class RunOptions:
@@ -59,13 +64,17 @@ class RunOptions:
     reuse_max_kelp_count: bool = False
     #: Where to write derived Landsat annual maxima (defaults to the annual dir).
     annual_max_dir: Path | None = None
+    #: Whether to write the mean composite to disk: "auto", "always" or "never".
+    #: "auto" skips it once the union grid exceeds MAX_COMPOSITE_PIXELS.
+    #: maxKelpCount is identical either way; this only controls the artefact.
+    composite: str = "auto"
 
 
 @dataclass
 class RunResult:
     """Everything a run produced, for inspection or testing."""
 
-    mean_raster: Path
+    mean_raster: Path | None
     max_kelp: pl.DataFrame
     pass_fail: pl.DataFrame
     annual: pl.DataFrame
@@ -93,8 +102,20 @@ def run(config: SensorConfig, options: RunOptions | None = None) -> RunResult:
         )
     log.info("Found %d source rasters in %s", len(quarterly), config.quarterly_dir)
 
-    mean_raster = _build_mean_composite(config, quarterly, options)
-    max_kelp = _max_kelp_count(config, hexagons, mean_raster, zones, options)
+    grid = Grid.union(quarterly)
+    log.info(
+        "Analysis grid: %d x %d px (%.1f Gpx) at %s m, %s",
+        grid.width,
+        grid.height,
+        grid.width * grid.height / 1e9,
+        grid.resolution[0],
+        grid.crs,
+    )
+
+    mean_raster = _build_mean_composite(config, quarterly, grid, options)
+    max_kelp = _max_kelp_count(
+        config, hexagons, quarterly, grid, mean_raster, zones, options
+    )
     eligible = max_kelp.filter(pl.col("maxKelpCount") >= MIN_MAX_KELP_COUNT)
     log.info(
         "%d of %d hexagons have maxKelpCount >= %d",
@@ -140,21 +161,32 @@ def run(config: SensorConfig, options: RunOptions | None = None) -> RunResult:
 
 
 def _build_mean_composite(
-    config: SensorConfig, quarterly: list[Path], options: RunOptions
-) -> Path:
+    config: SensorConfig, quarterly: list[Path], grid: Grid, options: RunOptions
+) -> Path | None:
+    """Write the mean composite, unless it would be impractically large.
+
+    Returns ``None`` when the composite is skipped; ``maxKelpCount`` is then
+    streamed straight off the raster stack instead.
+    """
     out_path = config.mean_raster_path
     if options.reuse_intermediates and out_path.exists():
         log.info("Reusing existing mean composite: %s", out_path)
         return out_path
 
-    grid = Grid.union(quarterly)
-    log.info(
-        "Analysis grid: %d x %d px at %s m, %s",
-        grid.width,
-        grid.height,
-        grid.resolution[0],
-        grid.crs,
-    )
+    pixels = grid.width * grid.height
+    if options.composite == "never" or (
+        options.composite == "auto" and pixels > MAX_COMPOSITE_PIXELS
+    ):
+        log.info(
+            "Skipping the mean composite (%.1f Gpx, ~%.0f GB as int16); "
+            "maxKelpCount will be streamed from the %d source rasters instead. "
+            "Pass --composite always to force writing it.",
+            pixels / 1e9,
+            pixels * 2 / 1e9,
+            len(quarterly),
+        )
+        return None
+
     return composite.mean_composite(
         quarterly,
         grid,
@@ -169,11 +201,17 @@ def _build_mean_composite(
 def _max_kelp_count(
     config: SensorConfig,
     hexagons: gpd.GeoDataFrame,
-    mean_raster: Path,
+    quarterly: list[Path],
+    grid: Grid,
+    mean_raster: Path | None,
     zones: Zones,
     options: RunOptions,
 ) -> pl.DataFrame:
-    """Pixels per hexagon that ever showed kelp, from the mean composite."""
+    """Pixels per hexagon that ever showed kelp, from the mean composite.
+
+    Reads the composite when one was written, and otherwise averages the source
+    stack on the fly. Both routes produce the same counts.
+    """
     if options.reuse_max_kelp_count:
         if "maxKelpCount" not in hexagons.columns:
             raise KeyError(
@@ -191,14 +229,28 @@ def _max_kelp_count(
             pl.col("maxKelpCount").cast(pl.Int64, strict=False).fill_null(0)
         )
 
-    stats = zonal.zonal_stats(
-        mean_raster,
-        zones,
-        value_fn=zonal.positive,
-        block=options.block,
-        batch=options.batch,
-        workers=options.workers,
-    )
+    if mean_raster is not None:
+        stats = zonal.zonal_stats(
+            mean_raster,
+            zones,
+            value_fn=zonal.positive,
+            block=options.block,
+            batch=options.batch,
+            workers=options.workers,
+        )
+    else:
+        stats = zonal.zonal_stack_stats(
+            quarterly,
+            zones,
+            grid,
+            scale=config.composite_scale,
+            value_fn=zonal.positive,
+            force_nodata=config.force_nodata,
+            preferred_band=config.preferred_band,
+            block=options.block,
+            batch=options.batch,
+            workers=options.workers,
+        )
     return stats.select(
         pl.col(ZONE_FIELD),
         pl.col("sum").round().cast(pl.Int64).alias("maxKelpCount"),
@@ -223,10 +275,14 @@ def _annual_rasters(
         raise ValueError(
             f"Could not parse a year from any file name in {config.annual_dir}"
         )
+    by_year = rasters.group_by_year(refs)
     log.info(
-        "Annual rasters: %s",
-        ", ".join(f"{ref.path.name} -> {ref.year}" for ref in refs),
+        "Annual rasters: %d files across %s",
+        len(refs),
+        ", ".join(f"{year} ({len(group)})" for year, group in by_year.items()),
     )
+    for ref in refs:
+        log.debug("  %s -> %d", ref.path.name, ref.year)
     return refs
 
 

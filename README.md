@@ -67,7 +67,7 @@ Written to `outputs/` (configurable):
 
 | File | Contents |
 |---|---|
-| `mean_<sensor>_int.tif` | Mean composite over all input rasters, percent cover, int16 |
+| `mean_<sensor>_int.tif` | Mean composite over all input rasters, percent cover, int16 (skipped for large grids — see below) |
 | `<sensor>_max_kelp_count.csv` | `maxKelpCount` for the hexagons that cleared the cutoff |
 | `<sensor>_yearly_pass_fail.csv` | 1 = year usable, 0 = screened out, one column per year |
 | `<sensor>_annual_kelp_filtered.csv` | `nKelp_Sum_<year>` = kelp area in m², blank where the year failed |
@@ -111,6 +111,22 @@ Everything else — thresholds (75 pixels, 75% coverage), the July rule, the
 scaling factors, cell-centre zone assignment — is unchanged. The screening logic
 is verified against a verbatim port of the notebook's algorithm on randomised
 inputs (`tests/test_passfail.py`).
+
+## Regional tiles and the mean composite
+
+Planet (and potentially S2) ships one raster per region per year — `2023q3_Haida_Gwaii_kelp_fraction_cog.tif`, `2023q3_Salish_Sea_...`, and so on — because a single BC-wide raster would be unmanageable. The union of those regions spans the entire coast, so compositing them into one file would mean a **67 Gpx / 134 GB** raster at 3 m. Landsat, at 30 m, is only 0.7 Gpx and composites fine.
+
+The mean composite exists solely to compute `maxKelpCount`, and the hexagons cover under 5% of that bounding box. So when the union grid is too large, the pipeline skips writing the composite and streams `maxKelpCount` directly off the raster stack instead: each tile is averaged in memory, thresholded, accumulated per hexagon, and discarded. Tiles that miss every hexagon, or every raster, are never read at all — for a six-region Planet stack that is 40 tiles out of 40,183.
+
+Both routes are verified to produce identical counts (`tests/test_zonal.py`), including the truncation to int16 that decides borderline pixels. Control it with:
+
+```bash
+--composite auto     # default: skip once the grid exceeds ~2 Gpx
+--composite always   # force the file, whatever the size
+--composite never    # always stream
+```
+
+`kelp-hex inspect` reports each raster's CRS, dimensions, pixel size and nodata, plus the resulting union grid and whether it can be written — worth checking before a first run on a new dataset. Regional rasters **must share a CRS and pixel size**; `inspect` will say so if they do not.
 
 ## Behaviour worth knowing
 
