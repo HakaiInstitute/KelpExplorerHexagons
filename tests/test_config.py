@@ -1,0 +1,104 @@
+"""Sensor configuration: defaults, TOML resolution and override precedence."""
+
+import pytest
+
+from kelp_hexagons.config import load_config, sensor_names
+
+TOML = """
+[defaults]
+hex_dir = "layers"
+output_dir = "results"
+
+[sensors.landsat]
+base_dir = "rasters/landsat"
+
+[sensors.s2]
+base_dir = "rasters/s2"
+annual_dir = "rasters/s2_annual"
+
+[sensors.planet]
+base_dir = "rasters/planet"
+"""
+
+
+@pytest.fixture
+def config_file(tmp_path):
+    path = tmp_path / "sensors.toml"
+    path.write_text(TOML)
+    return path
+
+
+def test_all_sensors_from_the_notebook_are_supported():
+    assert set(sensor_names()) == {"landsat", "s2", "planet"}
+
+
+def test_landsat_paths_follow_the_notebook_layout(config_file, tmp_path):
+    config = load_config("landsat", config_file)
+    assert config.quarterly_dir == tmp_path / "rasters/landsat/LSMerged_Quarterly"
+    assert config.annual_dir == tmp_path / "rasters/landsat/Annual_Max"
+    assert config.hex_path == tmp_path / "layers/BC_Hex_10km2_PotentialKelpArea.json"
+    assert config.output_dir == tmp_path / "results"
+    assert config.px_scaling_factor == 9
+    assert config.force_nodata == -128
+    assert config.quarterly_pass_fail is True
+    assert config.derive_annual_max is True
+
+
+def test_s2_uses_its_own_subdir_and_explicit_annual_dir(config_file, tmp_path):
+    config = load_config("s2", config_file)
+    assert config.quarterly_dir == tmp_path / "rasters/s2/v1"
+    assert config.annual_dir == tmp_path / "rasters/s2_annual"
+    assert config.hex_path.name == "BC_Hex_4km2_PotentialKelpArea.json"
+    assert config.file_pattern == "*frequency*"
+    assert config.px_scaling_factor == 100
+    assert config.composite_scale == 100.0
+    assert config.quarterly_pass_fail is False
+
+
+def test_planet_reuses_the_base_dir_for_both_stages(config_file, tmp_path):
+    config = load_config("planet", config_file)
+    assert config.quarterly_dir == tmp_path / "rasters/planet"
+    assert config.annual_dir == tmp_path / "rasters/planet"
+    assert config.hex_path.name == "BC_Hex_1km2_PotentialKelpArea.json"
+    assert config.file_pattern == "*fraction*"
+    assert config.px_scaling_factor == 9
+
+
+def test_overrides_beat_the_toml(config_file, tmp_path):
+    config = load_config(
+        "landsat", config_file, overrides={"quarterly_dir": "/elsewhere/quarterly"}
+    )
+    assert str(config.quarterly_dir) == "/elsewhere/quarterly"
+    assert config.annual_dir == tmp_path / "rasters/landsat/Annual_Max"
+
+
+def test_none_overrides_are_ignored(config_file, tmp_path):
+    config = load_config("landsat", config_file, overrides={"quarterly_dir": None})
+    assert config.quarterly_dir == tmp_path / "rasters/landsat/LSMerged_Quarterly"
+
+
+def test_s2_without_an_annual_dir_is_rejected(tmp_path):
+    path = tmp_path / "partial.toml"
+    path.write_text('[sensors.s2]\nbase_dir = "rasters/s2"\n')
+    with pytest.raises(ValueError, match="annual_dir is not configured"):
+        load_config("s2", path)
+
+
+def test_unknown_sensor_is_rejected():
+    with pytest.raises(ValueError, match="Unknown sensor"):
+        load_config("modis", None)
+
+
+def test_missing_config_file_is_reported(tmp_path):
+    with pytest.raises(FileNotFoundError):
+        load_config("landsat", tmp_path / "absent.toml")
+
+
+def test_output_paths_are_named_per_sensor(config_file):
+    config = load_config("planet", config_file)
+    assert config.mean_raster_path.name == "mean_planet_int.tif"
+    assert config.annual_csv.name == "planet_annual_kelp_filtered.csv"
+    assert (
+        config.output_vector_path(".gpkg").name
+        == "planet_Kelp_Hexagons_AnnualKelp.gpkg"
+    )

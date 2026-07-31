@@ -1,0 +1,420 @@
+"""End-to-end hexagon aggregation, replacing the ArcPy notebook workflow.
+
+Pipeline
+--------
+1. Build a mean composite over every quarterly raster (union extent).
+2. ``maxKelpCount`` per hexagon = pixels where the composite is above zero.
+3. Keep hexagons with ``maxKelpCount >= 75``.
+4. Screen each hexagon-year on observation coverage (see :mod:`passfail`).
+5. Sum the annual rasters per hexagon, scale to square metres, null out failures.
+6. Write the CSVs and the joined hexagon layer.
+"""
+
+import logging
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import geopandas as gpd
+import polars as pl
+
+from kelp_hexagons import composite, rasters, zonal
+from kelp_hexagons.config import (
+    MIN_MAX_KELP_COUNT,
+    ZONE_FIELD,
+    SensorConfig,
+)
+from kelp_hexagons.grid import Grid
+from kelp_hexagons.hexagons import (
+    Zones,
+    attach,
+    read_hexagons,
+    to_zones,
+    write_hexagons,
+)
+from kelp_hexagons.passfail import annual_coverage_pass_fail, landsat_pass_fail
+from kelp_hexagons.rasters import RasterRef
+
+log = logging.getLogger(__name__)
+
+#: Prefix used for the per-year kelp area columns, as in the original workflow.
+ANNUAL_COLUMN_PREFIX = "nKelp_Sum_"
+
+#: Name given to derived Landsat annual-maximum rasters.
+ANNUAL_MAX_TEMPLATE = "BritishColumbia_LSmerged_{year}_annual.tif"
+
+
+@dataclass
+class RunOptions:
+    """Tunables that do not describe the data itself."""
+
+    block: int = zonal.DEFAULT_BLOCK
+    batch: int = zonal.DEFAULT_BATCH
+    chunk: int = composite.DEFAULT_CHUNK
+    workers: int | None = None
+    output_formats: tuple[str, ...] = (".gpkg",)
+    #: Reuse an existing mean composite / annual maxima instead of rebuilding.
+    reuse_intermediates: bool = True
+    #: Take ``maxKelpCount`` from the hexagon layer instead of recomputing it.
+    reuse_max_kelp_count: bool = False
+    #: Where to write derived Landsat annual maxima (defaults to the annual dir).
+    annual_max_dir: Path | None = None
+
+
+@dataclass
+class RunResult:
+    """Everything a run produced, for inspection or testing."""
+
+    mean_raster: Path
+    max_kelp: pl.DataFrame
+    pass_fail: pl.DataFrame
+    annual: pl.DataFrame
+    hexagons: gpd.GeoDataFrame
+    outputs: list[Path] = field(default_factory=list)
+
+
+def run(config: SensorConfig, options: RunOptions | None = None) -> RunResult:
+    """Run the full aggregation for one sensor."""
+    options = options or RunOptions()
+    config.check_inputs()
+    config.output_dir.mkdir(parents=True, exist_ok=True)
+
+    started = time.perf_counter()
+    log.info("=== %s ===", config.name)
+
+    hexagons = read_hexagons(config.hex_path)
+    zones = to_zones(hexagons)
+
+    quarterly = rasters.list_rasters(config.quarterly_dir, config.file_pattern)
+    if not quarterly:
+        raise FileNotFoundError(
+            f"No rasters matching {config.file_pattern or '*.tif'} in "
+            f"{config.quarterly_dir}"
+        )
+    log.info("Found %d source rasters in %s", len(quarterly), config.quarterly_dir)
+
+    mean_raster = _build_mean_composite(config, quarterly, options)
+    max_kelp = _max_kelp_count(config, hexagons, mean_raster, zones, options)
+    eligible = max_kelp.filter(pl.col("maxKelpCount") >= MIN_MAX_KELP_COUNT)
+    log.info(
+        "%d of %d hexagons have maxKelpCount >= %d",
+        eligible.height,
+        max_kelp.height,
+        MIN_MAX_KELP_COUNT,
+    )
+    if eligible.is_empty():
+        raise RuntimeError(
+            "No hexagon reached the minimum maxKelpCount; check that the rasters "
+            "and hexagons overlap and that nodata is set correctly."
+        )
+
+    annual_refs = _annual_rasters(config, quarterly, options)
+    if config.quarterly_pass_fail:
+        pass_fail = _landsat_screening(config, quarterly, zones, eligible, options)
+    else:
+        pass_fail = None  # derived together with the annual sums below
+
+    annual, pass_fail = _annual_sums(
+        config, annual_refs, zones, eligible, pass_fail, options
+    )
+
+    outputs = _write_outputs(config, hexagons, eligible, pass_fail, annual, options)
+
+    log.info(
+        "Finished %s in %.1f s; wrote %s",
+        config.name,
+        time.perf_counter() - started,
+        ", ".join(str(p) for p in outputs),
+    )
+    return RunResult(
+        mean_raster=mean_raster,
+        max_kelp=max_kelp,
+        pass_fail=pass_fail,
+        annual=annual,
+        hexagons=hexagons,
+        outputs=outputs,
+    )
+
+
+# --- Stages ----------------------------------------------------------------
+
+
+def _build_mean_composite(
+    config: SensorConfig, quarterly: list[Path], options: RunOptions
+) -> Path:
+    out_path = config.mean_raster_path
+    if options.reuse_intermediates and out_path.exists():
+        log.info("Reusing existing mean composite: %s", out_path)
+        return out_path
+
+    grid = Grid.union(quarterly)
+    log.info(
+        "Analysis grid: %d x %d px at %s m, %s",
+        grid.width,
+        grid.height,
+        grid.resolution[0],
+        grid.crs,
+    )
+    return composite.mean_composite(
+        quarterly,
+        grid,
+        out_path,
+        scale=config.composite_scale,
+        force_nodata=config.force_nodata,
+        preferred_band=config.preferred_band,
+        chunk=options.chunk,
+    )
+
+
+def _max_kelp_count(
+    config: SensorConfig,
+    hexagons: gpd.GeoDataFrame,
+    mean_raster: Path,
+    zones: Zones,
+    options: RunOptions,
+) -> pl.DataFrame:
+    """Pixels per hexagon that ever showed kelp, from the mean composite."""
+    if options.reuse_max_kelp_count:
+        if "maxKelpCount" not in hexagons.columns:
+            raise KeyError(
+                f"--reuse-max-kelp-count was given but {config.hex_path} has no "
+                f"maxKelpCount field."
+            )
+        log.info("Reusing maxKelpCount from %s", config.hex_path.name)
+        existing = pl.DataFrame(
+            {
+                ZONE_FIELD: hexagons[ZONE_FIELD].astype(str).tolist(),
+                "maxKelpCount": hexagons["maxKelpCount"].tolist(),
+            }
+        )
+        return existing.with_columns(
+            pl.col("maxKelpCount").cast(pl.Int64, strict=False).fill_null(0)
+        )
+
+    stats = zonal.zonal_stats(
+        mean_raster,
+        zones,
+        value_fn=zonal.positive,
+        block=options.block,
+        batch=options.batch,
+        workers=options.workers,
+    )
+    return stats.select(
+        pl.col(ZONE_FIELD),
+        pl.col("sum").round().cast(pl.Int64).alias("maxKelpCount"),
+    )
+
+
+def _annual_rasters(
+    config: SensorConfig, quarterly: list[Path], options: RunOptions
+) -> list[RasterRef]:
+    """Locate (building them first, for Landsat) the annual rasters."""
+    if config.derive_annual_max:
+        _build_annual_maxima(config, quarterly, options)
+
+    found = rasters.list_rasters(config.annual_dir, config.annual_pattern)
+    if not found:
+        raise FileNotFoundError(
+            f"No annual rasters matching {config.annual_pattern or '*.tif'} in "
+            f"{config.annual_dir}"
+        )
+    refs = rasters.label_by_year(found)
+    if not refs:
+        raise ValueError(
+            f"Could not parse a year from any file name in {config.annual_dir}"
+        )
+    log.info(
+        "Annual rasters: %s",
+        ", ".join(f"{ref.path.name} -> {ref.year}" for ref in refs),
+    )
+    return refs
+
+
+def _build_annual_maxima(
+    config: SensorConfig, quarterly: list[Path], options: RunOptions
+) -> None:
+    """Collapse each year of quarterly rasters into an annual maximum."""
+    target_dir = options.annual_max_dir or config.annual_dir
+    target_dir.mkdir(parents=True, exist_ok=True)
+
+    by_year = rasters.group_by_year(rasters.label_by_quarter(quarterly))
+    if not by_year:
+        raise ValueError(
+            f"No quarterly raster in {config.quarterly_dir} has a parseable "
+            f"YYYY-MM-DD suffix, so annual maxima cannot be built."
+        )
+
+    for year, refs in by_year.items():
+        out_path = target_dir / ANNUAL_MAX_TEMPLATE.format(year=year)
+        if options.reuse_intermediates and out_path.exists():
+            log.info("Reusing existing annual max: %s", out_path.name)
+            continue
+        paths = [ref.path for ref in refs]
+        log.info("Building annual max for %d from %d rasters", year, len(paths))
+        composite.max_composite(
+            paths,
+            Grid.union(paths),
+            out_path,
+            force_nodata=config.force_nodata,
+            preferred_band=config.preferred_band,
+            chunk=options.chunk,
+        )
+
+
+def _landsat_screening(
+    config: SensorConfig,
+    quarterly: list[Path],
+    zones: Zones,
+    eligible: pl.DataFrame,
+    options: RunOptions,
+) -> pl.DataFrame:
+    """Pass/fail from per-quarter observation coverage.
+
+    Counts pixels with a real observation (value >= 0), which is what the
+    notebook's intermediate "good data" mask rasters encoded.
+    """
+    refs = rasters.label_by_quarter(quarterly)
+    if not refs:
+        raise ValueError(
+            f"No quarterly raster in {config.quarterly_dir} has a parseable "
+            f"YYYY-MM-DD suffix; quarterly screening is impossible."
+        )
+
+    frames = []
+    for index, ref in enumerate(refs, start=1):
+        log.info("[%d/%d] coverage %s", index, len(refs), ref.path.name)
+        stats = zonal.zonal_stats(
+            ref.path,
+            zones,
+            value_fn=zonal.observed,
+            force_nodata=config.force_nodata,
+            preferred_band=config.preferred_band,
+            block=options.block,
+            batch=options.batch,
+            workers=options.workers,
+        )
+        frames.append(
+            stats.select(
+                pl.col(ZONE_FIELD),
+                pl.lit(ref.year, dtype=pl.Int64).alias("year"),
+                pl.lit(ref.quarter, dtype=pl.String).alias("quarter"),
+                pl.col("sum").alias("observed"),
+            )
+        )
+
+    coverage = pl.concat(frames) if frames else pl.DataFrame()
+    return landsat_pass_fail(coverage, eligible)
+
+
+def _annual_sums(
+    config: SensorConfig,
+    annual_refs: list[RasterRef],
+    zones: Zones,
+    eligible: pl.DataFrame,
+    pass_fail: pl.DataFrame | None,
+    options: RunOptions,
+) -> tuple[pl.DataFrame, pl.DataFrame]:
+    """Kelp area per hexagon-year, nulled out where the year failed screening.
+
+    Rasters sharing a year are summed together, so a sensor tiled into regional
+    products aggregates correctly across tiles.
+    """
+    frames = []
+    for index, ref in enumerate(annual_refs, start=1):
+        log.info("[%d/%d] annual %s", index, len(annual_refs), ref.path.name)
+        stats = zonal.zonal_stats(
+            ref.path,
+            zones,
+            force_nodata=config.force_nodata,
+            preferred_band=config.preferred_band,
+            block=options.block,
+            batch=options.batch,
+            workers=options.workers,
+        )
+        frames.append(
+            stats.select(
+                pl.col(ZONE_FIELD),
+                pl.lit(ref.year, dtype=pl.Int64).alias("year"),
+                pl.col("count").alias("observed"),
+                pl.col("sum").alias("kelp"),
+            )
+        )
+
+    totals = (
+        pl.concat(frames)
+        .join(eligible.select(ZONE_FIELD), on=ZONE_FIELD, how="inner")
+        .group_by([ZONE_FIELD, "year"])
+        .agg(pl.col("observed").sum(), pl.col("kelp").sum())
+        .sort([ZONE_FIELD, "year"])
+    )
+
+    screening: pl.DataFrame = (
+        annual_coverage_pass_fail(
+            totals.select(ZONE_FIELD, "year", "observed"), eligible
+        )
+        if pass_fail is None
+        else pass_fail
+    )
+
+    annual = (
+        totals.join(screening, on=[ZONE_FIELD, "year"], how="left")
+        .with_columns(pl.col("passed").fill_null(0))
+        .with_columns(
+            pl.when(pl.col("passed") == 1)
+            .then(pl.col("kelp") * config.px_scaling_factor)
+            .otherwise(None)
+            .alias("kelp_area_m2")
+        )
+        .select(ZONE_FIELD, "year", "kelp_area_m2")
+    )
+    return annual, screening
+
+
+# --- Output ----------------------------------------------------------------
+
+
+def _pivot_years(table: pl.DataFrame, values: str, prefix: str = "") -> pl.DataFrame:
+    """Long (GRID_ID, year, value) -> wide, one column per year."""
+    if table.is_empty():
+        return pl.DataFrame(schema={ZONE_FIELD: pl.String})
+    wide = table.pivot(on="year", index=ZONE_FIELD, values=values)
+    years = sorted(int(c) for c in wide.columns if c != ZONE_FIELD)
+    return wide.select(
+        pl.col(ZONE_FIELD),
+        *[pl.col(str(year)).alias(f"{prefix}{year}") for year in years],
+    ).sort(ZONE_FIELD)
+
+
+def _write_outputs(
+    config: SensorConfig,
+    hexagons: gpd.GeoDataFrame,
+    eligible: pl.DataFrame,
+    pass_fail: pl.DataFrame,
+    annual: pl.DataFrame,
+    options: RunOptions,
+) -> list[Path]:
+    annual_wide = _pivot_years(annual, "kelp_area_m2", ANNUAL_COLUMN_PREFIX)
+    pass_fail_wide = _pivot_years(pass_fail, "passed")
+
+    annual_wide.write_csv(config.annual_csv)
+    pass_fail_wide.write_csv(config.pass_fail_csv)
+    max_kelp_csv = config.output_dir / f"{config.name}_max_kelp_count.csv"
+    eligible.write_csv(max_kelp_csv)
+    outputs = [config.annual_csv, config.pass_fail_csv, max_kelp_csv]
+
+    keep = eligible[ZONE_FIELD].to_list()
+    selected = hexagons[hexagons[ZONE_FIELD].astype(str).isin(keep)].copy()
+    # Drop any stale maxKelpCount carried in the source layer.
+    selected = selected.drop(
+        columns=[c for c in ("maxKelpCount", "SUM") if c in selected.columns]
+    )
+    joined = attach(selected, eligible.join(annual_wide, on=ZONE_FIELD, how="left"))
+
+    for suffix in options.output_formats:
+        outputs.append(write_hexagons(joined, config.output_vector_path(suffix)))
+
+    passed = int(pass_fail["passed"].sum()) if not pass_fail.is_empty() else 0
+    total = pass_fail.height
+    if total:
+        log.info("Pass rate: %d/%d (%.1f%%)", passed, total, 100 * passed / total)
+    return outputs

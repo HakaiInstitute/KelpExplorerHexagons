@@ -1,0 +1,199 @@
+"""Command line interface: ``kelp-hex``."""
+
+import argparse
+import logging
+import sys
+from pathlib import Path
+
+from kelp_hexagons import rasters
+from kelp_hexagons.config import load_config, sensor_names
+from kelp_hexagons.pipeline import RunOptions, run
+from kelp_hexagons.preprocess import extract_band
+
+DEFAULT_CONFIG = Path("sensors.toml")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="kelp-hex",
+        description="Aggregate kelp rasters into the Kelp Explorer hexagon grids.",
+    )
+    parser.add_argument(
+        "-v", "--verbose", action="store_true", help="Enable debug logging."
+    )
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    run_parser = subparsers.add_parser(
+        "run", help="Run the full aggregation for one sensor."
+    )
+    _add_config_args(run_parser)
+    run_parser.add_argument(
+        "--output-dir", type=Path, help="Where the CSVs and hexagon layers are written."
+    )
+    run_parser.add_argument(
+        "--format",
+        dest="output_formats",
+        action="append",
+        choices=[".gpkg", ".geojson", ".parquet", ".fgb", ".shp"],
+        help="Output vector format; repeat for several (default: .gpkg).",
+    )
+    run_parser.add_argument(
+        "--annual-max-dir",
+        type=Path,
+        help="Where derived Landsat annual maxima go (default: the annual dir).",
+    )
+    run_parser.add_argument(
+        "--overwrite",
+        action="store_true",
+        help="Rebuild composites even when the output files already exist.",
+    )
+    run_parser.add_argument(
+        "--reuse-max-kelp-count",
+        action="store_true",
+        help="Take maxKelpCount from the hexagon layer instead of recomputing it.",
+    )
+    run_parser.add_argument(
+        "--block", type=int, default=1024, help="Zonal statistics tile size in pixels."
+    )
+    run_parser.add_argument(
+        "--chunk", type=int, default=1024, help="Composite dask chunk size in pixels."
+    )
+    run_parser.add_argument(
+        "--workers", type=int, help="Worker threads (default: dask's choice)."
+    )
+    run_parser.set_defaults(func=_cmd_run)
+
+    inspect_parser = subparsers.add_parser(
+        "inspect",
+        help="List the rasters a run would use and how their dates were parsed.",
+    )
+    _add_config_args(inspect_parser)
+    inspect_parser.set_defaults(func=_cmd_inspect)
+
+    prep = subparsers.add_parser(
+        "extract-band",
+        help="Write the named band of multi-band rasters as single-band GeoTIFFs.",
+    )
+    prep.add_argument("--src-dir", type=Path, required=True)
+    prep.add_argument("--dest-dir", type=Path, required=True)
+    prep.add_argument("--band-name", default="classification")
+    prep.add_argument("--pattern", help="fnmatch pattern for input file names.")
+    prep.add_argument(
+        "--force-nodata", type=float, help="Nodata value to stamp on the outputs."
+    )
+    prep.add_argument("--overwrite", action="store_true")
+    prep.set_defaults(func=_cmd_extract_band)
+
+    return parser
+
+
+def _add_config_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--sensor", required=True, choices=sensor_names(), help="Sensor to process."
+    )
+    parser.add_argument(
+        "--config",
+        type=Path,
+        default=DEFAULT_CONFIG,
+        help=f"TOML file describing raster locations (default: {DEFAULT_CONFIG}).",
+    )
+    parser.add_argument("--hex-file", type=Path, help="Override the hexagon layer.")
+    parser.add_argument("--base-dir", type=Path, help="Override the sensor base dir.")
+    parser.add_argument(
+        "--quarterly-dir", type=Path, help="Override the quarterly raster dir."
+    )
+    parser.add_argument(
+        "--annual-dir", type=Path, help="Override the annual raster dir."
+    )
+
+
+def _config_from_args(args: argparse.Namespace):
+    config_path = args.config if args.config and Path(args.config).exists() else None
+    if args.config and config_path is None and args.config != DEFAULT_CONFIG:
+        raise FileNotFoundError(f"Config file not found: {args.config}")
+    return load_config(
+        args.sensor,
+        config_path,
+        overrides={
+            "hex_file": args.hex_file,
+            "base_dir": args.base_dir,
+            "quarterly_dir": args.quarterly_dir,
+            "annual_dir": args.annual_dir,
+            "output_dir": getattr(args, "output_dir", None),
+        },
+    )
+
+
+def _cmd_run(args: argparse.Namespace) -> int:
+    config = _config_from_args(args)
+    options = RunOptions(
+        block=args.block,
+        chunk=args.chunk,
+        workers=args.workers,
+        output_formats=tuple(args.output_formats or [".gpkg"]),
+        reuse_intermediates=not args.overwrite,
+        reuse_max_kelp_count=args.reuse_max_kelp_count,
+        annual_max_dir=args.annual_max_dir,
+    )
+    run(config, options)
+    return 0
+
+
+def _cmd_inspect(args: argparse.Namespace) -> int:
+    config = _config_from_args(args)
+    print(f"sensor            {config.name}")
+    print(f"hexagons          {config.hex_path}")
+    print(f"quarterly dir     {config.quarterly_dir}")
+    print(f"annual dir        {config.annual_dir}")
+    print(f"output dir        {config.output_dir}")
+    print(f"file pattern      {config.file_pattern or '(all GeoTIFFs)'}")
+    print(f"forced nodata     {config.force_nodata}")
+    print(f"composite scale   {config.composite_scale}")
+    print(f"pixel scaling     {config.px_scaling_factor} m2 per unit cover")
+    print(f"quarterly QA      {config.quarterly_pass_fail}")
+
+    for label, directory, pattern in (
+        ("quarterly", config.quarterly_dir, config.file_pattern),
+        ("annual", config.annual_dir, config.annual_pattern),
+    ):
+        print(f"\n{label} rasters in {directory}:")
+        if not directory.exists():
+            print("  (directory does not exist)")
+            continue
+        found = rasters.list_rasters(directory, pattern)
+        if not found:
+            print("  (none matched)")
+        for path in found:
+            year = rasters.extract_year(path.name)
+            quarter = rasters.extract_year_quarter(path.name)
+            stamp = f"{quarter[0]} {quarter[1]}" if quarter else f"{year}"
+            print(f"  {path.name}  ->  {stamp}")
+    return 0
+
+
+def _cmd_extract_band(args: argparse.Namespace) -> int:
+    written = extract_band(
+        args.src_dir,
+        args.dest_dir,
+        band_name=args.band_name,
+        pattern=args.pattern,
+        force_nodata=args.force_nodata,
+        overwrite=args.overwrite,
+    )
+    print(f"Wrote {len(written)} raster(s) to {args.dest_dir}")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    logging.basicConfig(
+        level=logging.DEBUG if args.verbose else logging.INFO,
+        format="%(asctime)s %(levelname)-7s %(message)s",
+        datefmt="%H:%M:%S",
+    )
+    logging.getLogger("rasterio").setLevel(logging.WARNING)
+    return args.func(args)
+
+
+if __name__ == "__main__":  # pragma: no cover
+    sys.exit(main())
