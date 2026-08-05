@@ -4,7 +4,8 @@ Pipeline
 --------
 1. Build a mean composite over every quarterly raster (union extent).
 2. ``maxKelpCount`` per hexagon = pixels where the composite is above zero.
-3. Keep hexagons with ``maxKelpCount >= 75``.
+3. Keep hexagons with ``maxKelpCount >= min_max_kelp_count`` (per sensor: 75 for
+   Landsat, 270 for Sentinel-2, 750 for Planet - the same 0.675% of the hexagon).
 4. Screen each hexagon-year on observation coverage (see :mod:`passfail`).
 5. Sum the annual rasters per hexagon, scale to square metres, null out failures.
 6. Write the CSVs and the joined hexagon layer.
@@ -28,7 +29,6 @@ import polars as pl
 
 from kelp_hexagons import composite, rasters, zonal
 from kelp_hexagons.config import (
-    MIN_MAX_KELP_COUNT,
     ZONE_FIELD,
     SensorConfig,
 )
@@ -124,12 +124,12 @@ def run(config: SensorConfig, options: RunOptions | None = None) -> RunResult:
     max_kelp = _max_kelp_count(
         config, hexagons, quarterly, grid, mean_raster, zones, options
     )
-    eligible = max_kelp.filter(pl.col("maxKelpCount") >= MIN_MAX_KELP_COUNT)
+    eligible = max_kelp.filter(pl.col("maxKelpCount") >= config.min_max_kelp_count)
     log.info(
         "%d of %d hexagons have maxKelpCount >= %d",
         eligible.height,
         max_kelp.height,
-        MIN_MAX_KELP_COUNT,
+        config.min_max_kelp_count,
     )
     if eligible.is_empty():
         raise RuntimeError(

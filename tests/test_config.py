@@ -79,6 +79,23 @@ def test_planet_thresholds_can_be_overridden(config_file):
     assert config.min_observations == 3
 
 
+def test_eligibility_threshold_scales_with_pixel_and_hexagon_size(config_file):
+    """Every sensor keeps hexagons holding the same 0.675% fraction of kelp.
+
+    75 px of 11,111 (Landsat 10 km2 / 30 m) = 0.675%; the same fraction of
+    40,000 px (S2 4 km2 / 10 m) is 270 and of 111,111 px (Planet 1 km2 / 3 m)
+    is 750.
+    """
+    expected = {"landsat": 75, "s2": 270, "planet": 750}
+    for sensor, threshold in expected.items():
+        assert load_config(sensor, config_file).min_max_kelp_count == threshold
+
+
+def test_eligibility_threshold_can_be_overridden(config_file):
+    config = load_config("planet", config_file, overrides={"min_max_kelp_count": 500})
+    assert config.min_max_kelp_count == 500
+
+
 def test_the_other_sensors_do_not_use_detections(config_file):
     for sensor in ("landsat", "s2"):
         config = load_config(sensor, config_file)

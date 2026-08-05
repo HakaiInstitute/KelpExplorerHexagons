@@ -39,3 +39,6 @@ base_dir = "/mnt/geospatial/Internal/OngoingProjects/Kelp_Explorer/BC_Planet_Kel
 # annual_dir and observations_dir all default to base_dir.
 # min_detections = 3
 # min_observations = 3
+# Eligibility floor, in pixels. 750 holds the same 0.675% of the hexagon that
+# Landsat's 75 does, after the 30 m -> 3 m and 10 km2 -> 1 km2 change.
+# min_max_kelp_count = 750

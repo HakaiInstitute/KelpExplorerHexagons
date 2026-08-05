@@ -22,6 +22,10 @@ def build_config(sensor, hex_path, tmp_path, **overrides):
         overrides={
             "hex_file": str(hex_path),
             "output_dir": str(tmp_path / "outputs"),
+            # The synthetic zones hold ~100 pixels, so every sensor is pinned to
+            # the Landsat threshold here; the production per-sensor values scale
+            # with real pixel and hexagon size and are checked in test_config.
+            "min_max_kelp_count": 75,
             **overrides,
         },
     )

@@ -103,13 +103,17 @@ binary presence layer that is streamed rather than written. From it:
   never reach 3 detections, so counting it would let a thin image stack read as
   "looked at, no kelp" instead of as missing data. The usual 75 % rule then
   applies against `maxKelpCount`.
+- **Eligibility**: hexagons need `maxKelpCount >= 750` at Planet's 3 m pixel —
+  the same 0.675 % of the hexagon that Landsat's 75 represents. See
+  [Deliberate differences](#deliberate-differences-from-the-notebook).
 
-Both thresholds are configurable per sensor in `sensors.toml`:
+These thresholds are configurable per sensor in `sensors.toml`:
 
 ```toml
 [sensors.planet]
 min_detections = 3
 min_observations = 3
+min_max_kelp_count = 750   # eligibility floor; see below
 observations_dir = "..."   # defaults to the annual dir
 ```
 
@@ -151,8 +155,22 @@ which leaves the source data untouched and removes an entire intermediate folder
    rasters, scaled to 0-100, wrote mask rasters and thresholded the result.
    Planet now thresholds detection counts directly (≥ 3) and takes coverage from
    the observations rasters. Landsat and Sentinel-2 keep the notebook's logic.
+5. **The eligibility floor scales with the grid.** The notebook applied its
+   `maxKelpCount >= 75` to every sensor, but 75 was derived from Landsat's 30 m
+   pixel in a 10 km² hexagon. Each sensor now uses the count holding the same
+   **0.675%** of the hexagon, so the filter keeps its selectivity:
 
-Everything else — thresholds (75 pixels, 75% coverage), the July rule, the
+   | Sensor | Hexagon | Pixel | px/hexagon | `min_max_kelp_count` |
+   |---|---|---|---|---|
+   | Landsat | 10 km² | 30 m | 11,111 | 75 |
+   | Sentinel-2 | 4 km² | 10 m | 40,000 | 270 |
+   | Planet | 1 km² | 3 m | 111,111 | 750 |
+
+   Holding the *absolute* area constant instead (75 × 900 m² = 67,500 m²) would
+   demand 6.75% of a Planet hexagon — ten times Landsat's kelp density — and cull
+   perfectly good habitat purely because the grid got finer.
+
+Everything else — the 75% coverage rule, the July rule, the
 scaling factors, cell-centre zone assignment — is unchanged. The screening logic
 is verified against a verbatim port of the notebook's algorithm on randomised
 inputs (`tests/test_passfail.py`).
