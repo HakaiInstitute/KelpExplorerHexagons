@@ -36,5 +36,6 @@ Results are written to two CSVs: one with the kelp areas per hexagon per year, o
    Keeping 75 would have made the filter ten times looser for Planet; holding the absolute area constant instead
    (67,500m²) would have made it ten times stricter.
 
-Thresholds live in `sensors.toml` — `min_detections` and `min_observations` both default to 3, and
-`min_max_kelp_count` defaults to 750 for Planet (75 Landsat, 270 Sentinel-2).
+Thresholds live in `sensors.toml` — `min_detections` and `min_observations` both default to 3.
+`min_max_kelp_count` is set there per sensor (75 Landsat, 270 Sentinel-2, 750 Planet) and is required: it counts
+pixels, so a value inherited from another sensor would be silently wrong rather than merely unset.

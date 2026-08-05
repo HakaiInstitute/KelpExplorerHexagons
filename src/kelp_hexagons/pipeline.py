@@ -4,8 +4,9 @@ Pipeline
 --------
 1. Build a mean composite over every quarterly raster (union extent).
 2. ``maxKelpCount`` per hexagon = pixels where the composite is above zero.
-3. Keep hexagons with ``maxKelpCount >= min_max_kelp_count`` (per sensor: 75 for
-   Landsat, 270 for Sentinel-2, 750 for Planet - the same 0.675% of the hexagon).
+3. Keep hexagons with ``maxKelpCount >= min_max_kelp_count``, set per sensor in
+   ``sensors.toml`` (75 Landsat, 270 S2, 750 Planet - the same 0.675% of the
+   hexagon, since the floor counts pixels and so tracks pixel and hexagon size).
 4. Screen each hexagon-year on observation coverage (see :mod:`passfail`).
 5. Sum the annual rasters per hexagon, scale to square metres, null out failures.
 6. Write the CSVs and the joined hexagon layer.

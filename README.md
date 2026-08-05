@@ -107,15 +107,20 @@ binary presence layer that is streamed rather than written. From it:
   the same 0.675 % of the hexagon that Landsat's 75 represents. See
   [Deliberate differences](#deliberate-differences-from-the-notebook).
 
-These thresholds are configurable per sensor in `sensors.toml`:
+These thresholds live per sensor in `sensors.toml`:
 
 ```toml
 [sensors.planet]
-min_detections = 3
-min_observations = 3
-min_max_kelp_count = 750   # eligibility floor; see below
+min_detections = 3         # optional, defaults to 3
+min_observations = 3       # optional, defaults to 3
+min_max_kelp_count = 750   # required, no default; see below
 observations_dir = "..."   # defaults to the annual dir
 ```
+
+`min_max_kelp_count` is **required** and has no fallback. It counts pixels, so a
+value inherited from another sensor is not merely unset but silently wrong —
+Landsat's 75 would make the filter ten times looser at Planet's 3 m pixel — so
+`load_config` raises rather than guess.
 
 Landsat and Sentinel-2 are untouched by this and still composite fractional or
 percent cover as before.
@@ -155,9 +160,10 @@ which leaves the source data untouched and removes an entire intermediate folder
    rasters, scaled to 0-100, wrote mask rasters and thresholded the result.
    Planet now thresholds detection counts directly (≥ 3) and takes coverage from
    the observations rasters. Landsat and Sentinel-2 keep the notebook's logic.
-5. **The eligibility floor scales with the grid.** The notebook applied its
-   `maxKelpCount >= 75` to every sensor, but 75 was derived from Landsat's 30 m
-   pixel in a 10 km² hexagon. Each sensor now uses the count holding the same
+5. **The eligibility floor scales with the grid, and is configuration.** The
+   notebook applied its `maxKelpCount >= 75` to every sensor, but 75 was derived
+   from Landsat's 30 m pixel in a 10 km² hexagon. Each sensor now sets
+   `min_max_kelp_count` in `sensors.toml` to the count holding the same
    **0.675%** of the hexagon, so the filter keeps its selectivity:
 
    | Sensor | Hexagon | Pixel | px/hexagon | `min_max_kelp_count` |

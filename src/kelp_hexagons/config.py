@@ -12,20 +12,11 @@ from typing import Any
 
 # --- Analysis constants (values taken from the original ArcPy notebook) -----
 
-#: Hexagons with fewer than this many "ever kelp" pixels are dropped from the
-#: outputs. The Landsat value of 75 comes from the original ArcPy notebook; the
-#: other sensors hold the same *fraction* of the hexagon (75 / 11,111 px =
-#: 0.675%) rather than the same absolute area, so the filter keeps its
-#: selectivity as the grid and pixel size change:
-#:
-#:     sensor   hexagon   pixel   px/hexagon   0.675%
-#:     landsat   10 km2    30 m       11,111       75
-#:     s2         4 km2    10 m       40,000      270
-#:     planet     1 km2     3 m      111,111      750
-#:
-#: Holding the absolute area constant instead (67,500 m2) would demand 10x the
-#: kelp density of Landsat on Planet's 10x smaller hexagon.
-MIN_MAX_KELP_COUNT = 75
+#: The eligibility floor - hexagons with fewer than N "ever kelp" pixels are
+#: dropped from the outputs - is deliberately *not* here. It counts pixels, so
+#: it has to track pixel and hexagon size, which makes it a property of the
+#: dataset rather than of the algorithm. It lives per sensor in ``sensors.toml``
+#: as ``min_max_kelp_count`` and is required; see that file for the derivation.
 
 #: A hexagon-year passes QA when its observed-pixel count reaches this fraction
 #: of the hexagon's ``maxKelpCount``.
@@ -70,9 +61,6 @@ class SensorDefaults:
     #: Sub-directory of ``base_dir`` holding the annual rasters.
     #: ``None`` means there is no convention and ``annual_dir`` must be given.
     annual_subdir: str | None
-    #: Minimum "ever kelp" pixels a hexagon needs to reach the outputs. Scales
-    #: with pixel and hexagon size - see :data:`MIN_MAX_KELP_COUNT`.
-    min_max_kelp_count: int
     #: Band description preferred when a raster has more than one band.
     preferred_band: str | None = None
     #: Planet reads integer detection counts and calls a pixel kelp when it was
@@ -94,7 +82,6 @@ SENSOR_DEFAULTS: dict[str, SensorDefaults] = {
         derive_annual_max=True,
         quarterly_subdir="LSMerged_Quarterly",
         annual_subdir="Annual_Max",
-        min_max_kelp_count=MIN_MAX_KELP_COUNT,  # 0.675% of 11,111 px
         preferred_band="classification",
     ),
     "s2": SensorDefaults(
@@ -107,7 +94,6 @@ SENSOR_DEFAULTS: dict[str, SensorDefaults] = {
         derive_annual_max=False,
         quarterly_subdir="v1",
         annual_subdir=None,
-        min_max_kelp_count=270,  # 0.675% of 40,000 px
     ),
     "planet": SensorDefaults(
         hex_file="BC_Hex_1km2_PotentialKelpArea.json",
@@ -119,7 +105,6 @@ SENSOR_DEFAULTS: dict[str, SensorDefaults] = {
         derive_annual_max=False,
         quarterly_subdir="",
         annual_subdir="",  # Planet reuses the same rasters as annual inputs
-        min_max_kelp_count=750,  # 0.675% of 111,111 px
         presence_from_detections=True,
         observations_pattern="*observations*",
     ),
@@ -148,12 +133,14 @@ class SensorConfig:
     quarterly_pass_fail: bool
     derive_annual_max: bool
     preferred_band: str | None
+    #: Eligibility floor in pixels; required, and set per sensor in the config
+    #: TOML because it has to track pixel and hexagon size.
+    min_max_kelp_count: int
     presence_from_detections: bool = False
     observations_dir: Path | None = None
     observations_pattern: str | None = None
     min_detections: int = MIN_DETECTIONS
     min_observations: int = MIN_OBSERVATIONS
-    min_max_kelp_count: int = MIN_MAX_KELP_COUNT
     extras: dict[str, Any] = field(default_factory=dict)
 
     @property
@@ -260,6 +247,18 @@ def load_config(
     file_pattern = pick("file_pattern", defaults.file_pattern)
     annual_dir = sub_dir(pick("annual_dir"), defaults.annual_subdir, "annual_dir")
 
+    # No fallback on purpose. The floor counts pixels, so a value borrowed from
+    # another sensor is silently wrong rather than merely unset - inheriting
+    # Landsat's 75 would make the filter ten times looser at Planet's 3 m pixel.
+    min_max_kelp_count = pick("min_max_kelp_count")
+    if min_max_kelp_count is None:
+        raise ValueError(
+            f"[{key}] min_max_kelp_count is not configured. Set "
+            f"sensors.{key}.min_max_kelp_count in the config TOML. It is the "
+            f"eligibility floor in pixels, so it depends on this sensor's pixel "
+            f"and hexagon size - see the derivation in sensors.toml."
+        )
+
     presence_from_detections = bool(
         pick("presence_from_detections", defaults.presence_from_detections)
     )
@@ -296,6 +295,6 @@ def load_config(
         ),
         min_detections=int(pick("min_detections", MIN_DETECTIONS)),
         min_observations=int(pick("min_observations", MIN_OBSERVATIONS)),
-        min_max_kelp_count=int(pick("min_max_kelp_count", defaults.min_max_kelp_count)),
+        min_max_kelp_count=int(min_max_kelp_count),
         extras={k: v for k, v in settings.items() if k.startswith("x_")},
     )

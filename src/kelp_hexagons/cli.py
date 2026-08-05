@@ -166,6 +166,7 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
     print(f"composite scale   {config.composite_scale}")
     print(f"pixel scaling     {config.px_scaling_factor} m2 per unit cover")
     print(f"quarterly QA      {config.quarterly_pass_fail}")
+    print(f"eligibility floor >= {config.min_max_kelp_count} maxKelpCount pixels")
 
     listings = [
         ("quarterly", config.quarterly_dir, config.file_pattern),
