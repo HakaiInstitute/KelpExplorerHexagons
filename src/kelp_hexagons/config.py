@@ -22,6 +22,14 @@ GOOD_DATA_FRACTION = 0.75
 #: A pixel counts toward ``maxKelpCount`` when the mean composite exceeds this.
 KELP_PRESENCE_THRESHOLD = 0
 
+#: Detections a Planet pixel needs before kelp counts as present there.
+MIN_DETECTIONS = 3
+
+#: Times a Planet pixel must have been looked at before it counts as observed.
+#: A pixel seen fewer times than :data:`MIN_DETECTIONS` could never qualify as
+#: kelp, so counting it as observed would read as "looked at, no kelp".
+MIN_OBSERVATIONS = 3
+
 #: Field holding the hexagon identifier in the hexagon layers.
 ZONE_FIELD = "GRID_ID"
 
@@ -52,6 +60,12 @@ class SensorDefaults:
     annual_subdir: str | None
     #: Band description preferred when a raster has more than one band.
     preferred_band: str | None = None
+    #: Planet reads integer detection counts and calls a pixel kelp when it was
+    #: detected at least :data:`MIN_DETECTIONS` times, rather than compositing
+    #: fractional cover. Coverage then comes from companion observation rasters.
+    presence_from_detections: bool = False
+    #: ``fnmatch`` pattern for those observation rasters; unused otherwise.
+    observations_pattern: str | None = None
 
 
 SENSOR_DEFAULTS: dict[str, SensorDefaults] = {
@@ -80,14 +94,16 @@ SENSOR_DEFAULTS: dict[str, SensorDefaults] = {
     ),
     "planet": SensorDefaults(
         hex_file="BC_Hex_1km2_PotentialKelpArea.json",
-        file_pattern="*fraction*",
+        file_pattern="*detections*",
         force_nodata=None,
-        px_scaling_factor=9,  # 3 m pixel = 9 m^2; fraction * 9
-        composite_scale=100.0,
+        px_scaling_factor=9,  # 3 m pixel = 9 m^2 per present pixel
+        composite_scale=1.0,  # detections are counts, not fractions
         quarterly_pass_fail=False,
         derive_annual_max=False,
         quarterly_subdir="",
         annual_subdir="",  # Planet reuses the same rasters as annual inputs
+        presence_from_detections=True,
+        observations_pattern="*observations*",
     ),
 }
 
@@ -114,6 +130,11 @@ class SensorConfig:
     quarterly_pass_fail: bool
     derive_annual_max: bool
     preferred_band: str | None
+    presence_from_detections: bool = False
+    observations_dir: Path | None = None
+    observations_pattern: str | None = None
+    min_detections: int = MIN_DETECTIONS
+    min_observations: int = MIN_OBSERVATIONS
     extras: dict[str, Any] = field(default_factory=dict)
 
     @property
@@ -141,6 +162,8 @@ class SensorConfig:
         # output and is created on demand.
         if not self.derive_annual_max:
             required.append(("annual_dir", self.annual_dir))
+        if self.presence_from_detections and self.observations_dir is not None:
+            required.append(("observations_dir", self.observations_dir))
 
         for label, path in required:
             if not path.exists():
@@ -216,6 +239,18 @@ def load_config(
         return base_dir / subdir if subdir else base_dir
 
     file_pattern = pick("file_pattern", defaults.file_pattern)
+    annual_dir = sub_dir(pick("annual_dir"), defaults.annual_subdir, "annual_dir")
+
+    presence_from_detections = bool(
+        pick("presence_from_detections", defaults.presence_from_detections)
+    )
+    # The observation rasters sit beside the annual detections unless told otherwise.
+    observations_dir_value = pick("observations_dir")
+    observations_dir = (
+        _resolve(root, observations_dir_value)
+        if observations_dir_value
+        else (annual_dir if presence_from_detections else None)
+    )
 
     return SensorConfig(
         name=key,
@@ -223,7 +258,7 @@ def load_config(
         quarterly_dir=sub_dir(
             pick("quarterly_dir"), defaults.quarterly_subdir, "quarterly_dir"
         ),
-        annual_dir=sub_dir(pick("annual_dir"), defaults.annual_subdir, "annual_dir"),
+        annual_dir=annual_dir,
         output_dir=output_dir,
         file_pattern=file_pattern,
         annual_pattern=pick("annual_pattern", file_pattern),
@@ -235,5 +270,12 @@ def load_config(
         ),
         derive_annual_max=bool(pick("derive_annual_max", defaults.derive_annual_max)),
         preferred_band=pick("preferred_band", defaults.preferred_band),
+        presence_from_detections=presence_from_detections,
+        observations_dir=observations_dir,
+        observations_pattern=pick(
+            "observations_pattern", defaults.observations_pattern
+        ),
+        min_detections=int(pick("min_detections", MIN_DETECTIONS)),
+        min_observations=int(pick("min_observations", MIN_OBSERVATIONS)),
         extras={k: v for k, v in settings.items() if k.startswith("x_")},
     )

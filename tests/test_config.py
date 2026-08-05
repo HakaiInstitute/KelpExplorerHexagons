@@ -60,8 +60,30 @@ def test_planet_reuses_the_base_dir_for_both_stages(config_file, tmp_path):
     assert config.quarterly_dir == tmp_path / "rasters/planet"
     assert config.annual_dir == tmp_path / "rasters/planet"
     assert config.hex_path.name == "BC_Hex_1km2_PotentialKelpArea.json"
-    assert config.file_pattern == "*fraction*"
+    assert config.file_pattern == "*detections*"
     assert config.px_scaling_factor == 9
+
+
+def test_planet_reads_detections_and_observations(config_file, tmp_path):
+    config = load_config("planet", config_file)
+    assert config.presence_from_detections is True
+    assert config.observations_dir == tmp_path / "rasters/planet"
+    assert config.observations_pattern == "*observations*"
+    assert config.min_detections == 3
+    assert config.min_observations == 3
+
+
+def test_planet_thresholds_can_be_overridden(config_file):
+    config = load_config("planet", config_file, overrides={"min_detections": 5})
+    assert config.min_detections == 5
+    assert config.min_observations == 3
+
+
+def test_the_other_sensors_do_not_use_detections(config_file):
+    for sensor in ("landsat", "s2"):
+        config = load_config(sensor, config_file)
+        assert config.presence_from_detections is False
+        assert config.observations_dir is None
 
 
 def test_overrides_beat_the_toml(config_file, tmp_path):

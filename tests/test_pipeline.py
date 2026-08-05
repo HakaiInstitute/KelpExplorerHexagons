@@ -190,17 +190,17 @@ def test_landsat_selects_the_classification_band(hex_path, tmp_path, base_percen
     assert counts == {"A": 100, "B": 80, "C": 50, "D": 0}
 
 
-# --- Planet / Sentinel-2 ---------------------------------------------------
+# --- Sentinel-2 ------------------------------------------------------------
 
 
 @pytest.fixture
-def planet_dir(tmp_path, base_percent) -> Path:
+def fraction_dir(tmp_path, base_percent) -> Path:
     """Fractional rasters split into two regional tiles per year.
 
     Region 1 covers zones A and C, region 2 covers B and D. In 2019 region 2 is
     almost entirely nodata, so zone B should be screened out that year.
     """
-    directory = tmp_path / "planet"
+    directory = tmp_path / "fractions"
     fractions = base_percent / 100.0
 
     for year in (2018, 2019):
@@ -212,7 +212,7 @@ def planet_dir(tmp_path, base_percent) -> Path:
                 RES, 0.0, ORIGIN_X + cols.start * RES, 0.0, -RES, ORIGIN_Y
             )
             write_raster(
-                directory / f"BC_Planet_{year}_fraction_{region}.tif",
+                directory / f"BC_S2_{year}_fraction_{region}.tif",
                 values,
                 nodata=-9999.0,
                 dtype="float32",
@@ -221,16 +221,19 @@ def planet_dir(tmp_path, base_percent) -> Path:
     return directory
 
 
-@pytest.mark.parametrize("sensor", ["planet", "s2"])
-def test_fractional_sensors_end_to_end(hex_path, tmp_path, planet_dir, sensor):
-    config = build_config(
-        sensor,
+def s2_config(hex_path, tmp_path, fraction_dir):
+    return build_config(
+        "s2",
         hex_path,
         tmp_path,
-        quarterly_dir=str(planet_dir),
-        annual_dir=str(planet_dir),
+        quarterly_dir=str(fraction_dir),
+        annual_dir=str(fraction_dir),
         file_pattern="*fraction*",
     )
+
+
+def test_s2_end_to_end(hex_path, tmp_path, fraction_dir):
+    config = s2_config(hex_path, tmp_path, fraction_dir)
     result = run(config, OPTIONS)
 
     # Fractions are scaled to percent before thresholding, so the counts match
@@ -253,19 +256,156 @@ def test_fractional_sensors_end_to_end(hex_path, tmp_path, planet_dir, sensor):
     assert areas[("B", 2019)] is None
 
 
+# --- Planet ----------------------------------------------------------------
+
+
+def write_planet_pair(
+    directory: Path,
+    year: int,
+    region: str,
+    detections: np.ndarray,
+    observations: np.ndarray,
+    cols: slice,
+) -> None:
+    """Write one region-year's detection and observation rasters.
+
+    Names follow the real products: ``2024q3_North_Coast_kelp_detections_cog.tif``
+    and ``2024q3_Haida_Gwaii_observations_cog.tif``.
+    """
+    transform = Affine(RES, 0.0, ORIGIN_X + cols.start * RES, 0.0, -RES, ORIGIN_Y)
+    for kind, values in (
+        ("kelp_detections", detections),
+        ("observations", observations),
+    ):
+        write_raster(
+            directory / f"{year}q3_{region}_{kind}_cog.tif",
+            values,
+            nodata=-9999.0,
+            dtype="int16",
+            transform=transform,
+        )
+
+
+@pytest.fixture
+def planet_dir(tmp_path, base_detections) -> Path:
+    """Detection and observation counts, split into two regional tiles per year.
+
+    Region 1 covers zones A and C, region 2 covers B and D. In 2019 region 2 was
+    barely looked at, so zone B should be screened out that year.
+    """
+    directory = tmp_path / "planet"
+    looks = np.full((SIZE, SIZE), 5, dtype=np.int16)
+
+    for year in (2018, 2019):
+        for region, cols in (
+            ("North_Coast", slice(0, 10)),
+            ("Haida_Gwaii", slice(10, 20)),
+        ):
+            detections = base_detections[:, cols].copy()
+            observations = looks[:, cols].copy()
+            if year == 2019 and region == "Haida_Gwaii":
+                detections[:9, :] = -9999
+                # One look is too few to ever reach three detections, so these
+                # pixels are missing data rather than "observed, no kelp".
+                observations[:9, :] = 1
+            write_planet_pair(directory, year, region, detections, observations, cols)
+    return directory
+
+
+def test_planet_end_to_end(hex_path, tmp_path, planet_dir):
+    config = build_config(
+        "planet",
+        hex_path,
+        tmp_path,
+        quarterly_dir=str(planet_dir),
+        annual_dir=str(planet_dir),
+    )
+    result = run(config, OPTIONS)
+
+    # Pixels detected at least three times in any year. Zone B's 20 pixels with
+    # only two detections do not count.
+    counts = dict(zip(result.max_kelp["GRID_ID"], result.max_kelp["maxKelpCount"]))
+    assert counts == {"A": 100, "B": 80, "C": 50, "D": 0}
+
+    assert pass_lookup(result.pass_fail) == {
+        ("A", 2018): 1,
+        ("A", 2019): 1,
+        ("B", 2018): 1,
+        ("B", 2019): 0,  # too few looks over Haida Gwaii
+    }
+
+    # Presence is binary: each qualifying pixel contributes a whole 9 m2.
+    areas = annual_lookup(result.annual)
+    assert areas[("A", 2018)] == pytest.approx(100 * 9)
+    assert areas[("A", 2019)] == pytest.approx(100 * 9)
+    assert areas[("B", 2018)] == pytest.approx(80 * 9)
+    assert areas[("B", 2019)] is None
+
+
+def test_planet_never_writes_a_mean_composite(hex_path, tmp_path, planet_dir):
+    """Even forced, there is no composite to build - presence is a threshold."""
+    config = build_config(
+        "planet",
+        hex_path,
+        tmp_path,
+        quarterly_dir=str(planet_dir),
+        annual_dir=str(planet_dir),
+    )
+    result = run(config, RunOptions(block=8, chunk=8, composite="always"))
+
+    assert result.mean_raster is None
+    assert not config.mean_raster_path.exists()
+
+
+def test_planet_detection_threshold_is_configurable(hex_path, tmp_path, planet_dir):
+    """Lowering the bar to two detections brings zone B's extra pixels in."""
+    config = build_config(
+        "planet",
+        hex_path,
+        tmp_path,
+        quarterly_dir=str(planet_dir),
+        annual_dir=str(planet_dir),
+        min_detections=2,
+    )
+    result = run(config, OPTIONS)
+
+    counts = dict(zip(result.max_kelp["GRID_ID"], result.max_kelp["maxKelpCount"]))
+    assert counts["B"] == 100
+    assert annual_lookup(result.annual)[("B", 2018)] == pytest.approx(100 * 9)
+
+
+def test_planet_missing_observations_are_rejected(hex_path, tmp_path, planet_dir):
+    """Screening cannot be silently skipped when the observation rasters are absent."""
+    for path in planet_dir.glob("*observations*"):
+        path.unlink()
+
+    config = build_config(
+        "planet",
+        hex_path,
+        tmp_path,
+        quarterly_dir=str(planet_dir),
+        annual_dir=str(planet_dir),
+    )
+    with pytest.raises(FileNotFoundError, match="No observation rasters"):
+        run(config, OPTIONS)
+
+
 def test_regional_tiles_are_summed_not_overwritten(tmp_path):
     """A hexagon straddling two tiles gets the total of both, not the last one."""
     directory = tmp_path / "planet"
-    fractions = np.full((SIZE, SIZE), 0.5, dtype=np.float32)
+    detections = np.full((SIZE, SIZE), 5, dtype=np.int16)
 
-    for region, cols in (("region1", slice(0, 10)), ("region2", slice(10, 20))):
-        transform = Affine(RES, 0.0, ORIGIN_X + cols.start * RES, 0.0, -RES, ORIGIN_Y)
-        write_raster(
-            directory / f"BC_Planet_2018_fraction_{region}.tif",
-            fractions[:, cols],
-            nodata=-9999.0,
-            dtype="float32",
-            transform=transform,
+    for region, cols in (
+        ("North_Coast", slice(0, 10)),
+        ("Haida_Gwaii", slice(10, 20)),
+    ):
+        write_planet_pair(
+            directory,
+            2018,
+            region,
+            detections[:, cols],
+            detections[:, cols],
+            cols,
         )
 
     # A hexagon spanning both tiles: 20 x 10 pixels straddling the tile seam.
@@ -285,9 +425,9 @@ def test_regional_tiles_are_summed_not_overwritten(tmp_path):
     )
     result = run(config, OPTIONS)
 
-    # 200 pixels at 0.5 cover, 5 pixels of tile 1 and 5 of tile 2 per row.
+    # 200 present pixels, 5 pixels of tile 1 and 5 of tile 2 per row.
     areas = annual_lookup(result.annual)
-    assert areas[("S", 2018)] == pytest.approx(0.5 * 200 * 9, rel=1e-5)
+    assert areas[("S", 2018)] == pytest.approx(200 * 9)
 
 
 def _box_from_pixels(row_start, row_stop, col_start, col_stop):
@@ -301,26 +441,14 @@ def _box_from_pixels(row_start, row_stop, col_start, col_stop):
     )
 
 
-def test_skipping_the_composite_changes_nothing(hex_path, tmp_path, planet_dir):
+def test_skipping_the_composite_changes_nothing(hex_path, tmp_path, fraction_dir):
     """A run that streams maxKelpCount must match one that writes the composite.
 
-    This is what makes Planet's regional stack workable: its union grid spans
-    the whole coast and cannot be written as a single raster.
+    This is what makes a large regional stack workable: its union grid can span
+    a whole coast and cannot be written as a single raster.
     """
-    written = build_config(
-        "planet",
-        hex_path,
-        tmp_path / "written",
-        quarterly_dir=str(planet_dir),
-        annual_dir=str(planet_dir),
-    )
-    streamed = build_config(
-        "planet",
-        hex_path,
-        tmp_path / "streamed",
-        quarterly_dir=str(planet_dir),
-        annual_dir=str(planet_dir),
-    )
+    written = s2_config(hex_path, tmp_path / "written", fraction_dir)
+    streamed = s2_config(hex_path, tmp_path / "streamed", fraction_dir)
 
     with_composite = run(
         written, RunOptions(block=8, chunk=8, workers=2, composite="always")
@@ -338,17 +466,11 @@ def test_skipping_the_composite_changes_nothing(hex_path, tmp_path, planet_dir):
     assert pass_lookup(with_composite.pass_fail) == pass_lookup(without.pass_fail)
 
 
-def test_auto_skips_the_composite_for_oversized_grids(hex_path, tmp_path, planet_dir):
+def test_auto_skips_the_composite_for_oversized_grids(hex_path, tmp_path, fraction_dir):
     """'auto' must base its decision on the union grid size."""
     import kelp_hexagons.pipeline as pipeline_module
 
-    config = build_config(
-        "planet",
-        hex_path,
-        tmp_path,
-        quarterly_dir=str(planet_dir),
-        annual_dir=str(planet_dir),
-    )
+    config = s2_config(hex_path, tmp_path, fraction_dir)
     # The synthetic grid is tiny, so lower the ceiling instead of building a
     # gigapixel fixture.
     original = pipeline_module.MAX_COMPOSITE_PIXELS

@@ -8,6 +8,14 @@ Pipeline
 4. Screen each hexagon-year on observation coverage (see :mod:`passfail`).
 5. Sum the annual rasters per hexagon, scale to square metres, null out failures.
 6. Write the CSVs and the joined hexagon layer.
+
+Planet takes a different route through steps 1, 2 and 5. Its rasters are integer
+detection counts, so kelp presence is a threshold rather than a composite: a
+pixel holds kelp in a given year when it was detected at least
+``min_detections`` times. There is no mean composite; ``maxKelpCount`` is the
+count of pixels that cleared that bar in *any* year, the annual figure is the
+count that cleared it that year (each present pixel contributing a whole pixel
+of area), and coverage comes from companion observation-count rasters.
 """
 
 import logging
@@ -130,7 +138,9 @@ def run(config: SensorConfig, options: RunOptions | None = None) -> RunResult:
         )
 
     annual_refs = _annual_rasters(config, quarterly, options)
-    if config.quarterly_pass_fail:
+    if config.presence_from_detections:
+        pass_fail = _observation_screening(config, zones, eligible, options)
+    elif config.quarterly_pass_fail:
         pass_fail = _landsat_screening(config, quarterly, zones, eligible, options)
     else:
         pass_fail = None  # derived together with the annual sums below
@@ -168,6 +178,15 @@ def _build_mean_composite(
     Returns ``None`` when the composite is skipped; ``maxKelpCount`` is then
     streamed straight off the raster stack instead.
     """
+    if config.presence_from_detections:
+        log.info(
+            "Skipping the mean composite: %s thresholds detection counts at >= %d "
+            "instead of averaging them.",
+            config.name,
+            config.min_detections,
+        )
+        return None
+
     out_path = config.mean_raster_path
     if options.reuse_intermediates and out_path.exists():
         log.info("Reusing existing mean composite: %s", out_path)
@@ -207,10 +226,12 @@ def _max_kelp_count(
     zones: Zones,
     options: RunOptions,
 ) -> pl.DataFrame:
-    """Pixels per hexagon that ever showed kelp, from the mean composite.
+    """Pixels per hexagon that ever showed kelp.
 
-    Reads the composite when one was written, and otherwise averages the source
-    stack on the fly. Both routes produce the same counts.
+    For Planet that means pixels whose detection count reached the threshold in
+    at least one year. For the other sensors it comes off the mean composite,
+    read from disk when one was written and otherwise averaged from the source
+    stack on the fly; both of those routes produce the same counts.
     """
     if options.reuse_max_kelp_count:
         if "maxKelpCount" not in hexagons.columns:
@@ -229,7 +250,22 @@ def _max_kelp_count(
             pl.col("maxKelpCount").cast(pl.Int64, strict=False).fill_null(0)
         )
 
-    if mean_raster is not None:
+    if config.presence_from_detections:
+        log.info(
+            "Counting pixels detected >= %d times in any year", config.min_detections
+        )
+        stats = zonal.zonal_presence_stats(
+            quarterly,
+            zones,
+            grid,
+            threshold=config.min_detections,
+            force_nodata=config.force_nodata,
+            preferred_band=config.preferred_band,
+            block=options.block,
+            batch=options.batch,
+            workers=options.workers,
+        )
+    elif mean_raster is not None:
         stats = zonal.zonal_stats(
             mean_raster,
             zones,
@@ -362,6 +398,68 @@ def _landsat_screening(
     return landsat_pass_fail(coverage, eligible)
 
 
+def _observation_screening(
+    config: SensorConfig,
+    zones: Zones,
+    eligible: pl.DataFrame,
+    options: RunOptions,
+) -> pl.DataFrame:
+    """Pass/fail from the companion observation-count rasters.
+
+    A pixel counts as observed only once it was looked at ``min_observations``
+    times. Fewer looks than the detection threshold could never yield kelp, so
+    treating such a pixel as observed would let a thin image stack read as
+    "looked at, no kelp" rather than as missing data.
+
+    Rasters sharing a year are summed, so regional tiles aggregate correctly.
+    """
+    directory = config.observations_dir
+    if directory is None:
+        raise ValueError(
+            f"[{config.name}] presence_from_detections is set but observations_dir "
+            f"is not configured."
+        )
+    paths = rasters.list_rasters(directory, config.observations_pattern)
+    if not paths:
+        raise FileNotFoundError(
+            f"No observation rasters matching "
+            f"{config.observations_pattern or '*.tif'} in {directory}"
+        )
+    refs = rasters.label_by_year(paths)
+    if not refs:
+        raise ValueError(f"Could not parse a year from any file name in {directory}")
+    log.info("Observation rasters: %d files", len(refs))
+
+    frames = []
+    for index, ref in enumerate(refs, start=1):
+        log.info("[%d/%d] observations %s", index, len(refs), ref.path.name)
+        stats = zonal.zonal_stats(
+            ref.path,
+            zones,
+            value_fn=zonal.at_least(config.min_observations),
+            force_nodata=config.force_nodata,
+            preferred_band=config.preferred_band,
+            block=options.block,
+            batch=options.batch,
+            workers=options.workers,
+        )
+        frames.append(
+            stats.select(
+                pl.col(ZONE_FIELD),
+                pl.lit(ref.year, dtype=pl.Int64).alias("year"),
+                pl.col("sum").alias("observed"),
+            )
+        )
+
+    coverage = (
+        pl.concat(frames)
+        .group_by([ZONE_FIELD, "year"])
+        .agg(pl.col("observed").sum())
+        .sort([ZONE_FIELD, "year"])
+    )
+    return annual_coverage_pass_fail(coverage, eligible)
+
+
 def _annual_sums(
     config: SensorConfig,
     annual_refs: list[RasterRef],
@@ -374,13 +472,24 @@ def _annual_sums(
 
     Rasters sharing a year are summed together, so a sensor tiled into regional
     products aggregates correctly across tiles.
+
+    For Planet the per-hexagon total is a count of present pixels rather than a
+    sum of fractional cover, so each present pixel contributes a whole pixel of
+    area; ``px_scaling_factor`` converts either to square metres.
     """
+    value_fn = (
+        zonal.at_least(config.min_detections)
+        if config.presence_from_detections
+        else None
+    )
+
     frames = []
     for index, ref in enumerate(annual_refs, start=1):
         log.info("[%d/%d] annual %s", index, len(annual_refs), ref.path.name)
         stats = zonal.zonal_stats(
             ref.path,
             zones,
+            value_fn=value_fn,
             force_nodata=config.force_nodata,
             preferred_band=config.preferred_band,
             block=options.block,
@@ -411,6 +520,16 @@ def _annual_sums(
         if pass_fail is None
         else pass_fail
     )
+
+    # A year with no screening row fails below, which is the safe default but is
+    # nearly always a missing input rather than a genuine data-quality verdict.
+    unscreened = set(totals["year"].unique()) - set(screening["year"].unique())
+    if unscreened:
+        log.warning(
+            "No coverage information for %s; those years will be blank. Check "
+            "that every annual raster has a matching observation raster.",
+            ", ".join(str(year) for year in sorted(unscreened)),
+        )
 
     annual = (
         totals.join(screening, on=[ZONE_FIELD, "year"], how="left")

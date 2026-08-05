@@ -31,5 +31,11 @@ annual_dir = "/mnt/geospatial/Internal/OngoingProjects/SKeMa/annual_kelp_maps"
 
 [sensors.planet]
 base_dir = "/mnt/geospatial/Internal/OngoingProjects/Kelp_Explorer/BC_Planet_Kelp_Datasets"
-# Planet uses the same rasters for both the composite and the annual totals,
-# so quarterly_dir and annual_dir both default to base_dir.
+# Planet reads integer *detections* rasters (one per region per year, e.g.
+# 2024q3_North_Coast_kelp_detections_cog.tif) and calls a pixel kelp when it was
+# detected at least min_detections times. Coverage comes from the companion
+# *observations* rasters (2024q3_Haida_Gwaii_observations_cog.tif), which sit in
+# the same folder unless observations_dir says otherwise. quarterly_dir,
+# annual_dir and observations_dir all default to base_dir.
+# min_detections = 3
+# min_observations = 3
