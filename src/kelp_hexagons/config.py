@@ -73,7 +73,7 @@ class SensorDefaults:
 
 SENSOR_DEFAULTS: dict[str, SensorDefaults] = {
     "landsat": SensorDefaults(
-        hex_file="BC_Hex_10km2_PotentialKelpArea.json",
+        hex_file="BC_Hex_10km2_PotentialKelpArea.fgb",
         file_pattern=None,
         force_nodata=-128,
         px_scaling_factor=9,  # 30 m pixel = 900 m^2; percent cover / 100 * 900
