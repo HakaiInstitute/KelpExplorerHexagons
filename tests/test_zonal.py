@@ -6,6 +6,8 @@ import rasterio
 from conftest import SIZE, ZONE_SLICES, write_raster
 from rasterio import features
 
+from kelp_hexagons import zonal
+from kelp_hexagons.grid import Grid
 from kelp_hexagons.hexagons import read_hexagons, to_zones
 from kelp_hexagons.zonal import observed, positive, zonal_stats
 
@@ -353,3 +355,92 @@ def test_presence_skips_rasters_that_miss_every_zone(tmp_path, zones):
         zonal_presence_stats(paths, zones, Grid.union(paths), threshold=3, block=8)
     )
     assert actual["A"] == (100, 100.0)
+
+
+# --- File descriptor budget ------------------------------------------------
+
+
+def test_workers_are_capped_by_the_descriptor_limit(monkeypatch):
+    """threads x rasters must stay inside the process's open-file limit.
+
+    A stack task holds one handle per raster for as long as it runs, so the
+    169-raster Landsat archive on 24 threads wants ~4,000 descriptors - well
+    past the 1,024 Linux ships by default.
+    """
+    monkeypatch.setattr(zonal, "_descriptor_limit", lambda: 1024)
+    budget = int(1024 * zonal.FD_SHARE) - zonal.FD_HEADROOM
+
+    capped = zonal._fd_safe_workers(24, 169)
+    assert capped is not None
+    assert capped * 169 <= budget
+    assert capped >= 1
+
+
+def test_a_generous_descriptor_limit_leaves_the_thread_count_alone(monkeypatch):
+    """The cap must not slow down a machine that has the headroom."""
+    monkeypatch.setattr(zonal, "_descriptor_limit", lambda: 1_048_576)
+    assert zonal._fd_safe_workers(24, 169) == 24
+    assert zonal._fd_safe_workers(None, 169) is None
+
+
+def test_a_shallow_stack_is_never_capped(monkeypatch):
+    """Few rasters cannot exhaust anything, whatever the limit."""
+    monkeypatch.setattr(zonal, "_descriptor_limit", lambda: 1024)
+    assert zonal._fd_safe_workers(8, 4) == 8
+
+
+def test_an_unreadable_descriptor_limit_is_not_second_guessed(monkeypatch):
+    monkeypatch.setattr(zonal, "_descriptor_limit", lambda: None)
+    assert zonal._fd_safe_workers(24, 169) == 24
+
+
+def test_stack_stats_stay_inside_a_tight_descriptor_limit(
+    tmp_path, hex_path, monkeypatch
+):
+    """The cap must hold on a real run, not just in arithmetic."""
+    import os
+    import threading
+
+    monkeypatch.setattr(zonal, "_descriptor_limit", lambda: 1024)
+    budget = int(1024 * zonal.FD_SHARE) - zonal.FD_HEADROOM
+
+    values = np.zeros((SIZE, SIZE), dtype=np.float32)
+    rows, cols = ZONE_SLICES["A"]
+    values[rows, cols] = 50.0
+    paths = [
+        write_raster(tmp_path / f"r{i:03d}.tif", values, nodata=-128, dtype="int16")
+        for i in range(40)
+    ]
+
+    peak = 0
+    stop = threading.Event()
+
+    def watch():
+        nonlocal peak
+        while not stop.is_set():
+            try:
+                peak = max(peak, len(os.listdir(f"/proc/{os.getpid()}/fd")))
+            except OSError:  # pragma: no cover - not Linux
+                return
+            stop.wait(0.01)
+
+    watcher = threading.Thread(target=watch, daemon=True)
+    watcher.start()
+    try:
+        zones = to_zones(read_hexagons(hex_path))
+        zonal.zonal_stack_stats(
+            paths,
+            zones,
+            Grid.union(paths),
+            value_fn=zonal.positive,
+            force_nodata=-128,
+            # Small tiles, one per task: enough tasks to saturate the threads,
+            # which is what turns 40 rasters into ~1,000 open files uncapped.
+            block=4,
+            batch=1,
+        )
+    finally:
+        stop.set()
+        watcher.join(timeout=2)
+
+    assert peak <= budget + zonal.FD_HEADROOM

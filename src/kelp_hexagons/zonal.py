@@ -9,6 +9,7 @@ bounded regardless of raster size.
 """
 
 import logging
+import os
 from collections import defaultdict
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import ExitStack, contextmanager
@@ -41,6 +42,64 @@ DEFAULT_BATCH = 8
 
 #: A function mapping valid pixel values to the quantity being summed.
 ValueFn = Callable[[np.ndarray], np.ndarray]
+
+#: Descriptors reserved for everything that is not a raster in a stack task:
+#: the interpreter, the hexagon layer, the outputs, GDAL's own bookkeeping.
+FD_HEADROOM = 256
+
+#: Share of the descriptor limit one computation may claim.
+FD_SHARE = 0.8
+
+
+def _descriptor_limit() -> int | None:
+    """The process's soft open-file limit, or ``None`` where it cannot be read."""
+    try:
+        import resource
+
+        soft, _hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    except ImportError, AttributeError, OSError, ValueError:  # pragma: no cover
+        return None
+    if soft in (-1, None):  # RLIM_INFINITY
+        return None
+    return int(soft)
+
+
+def _fd_safe_workers(requested: int | None, per_task: int) -> int | None:
+    """Cap the thread count so open rasters cannot exhaust the descriptor limit.
+
+    A stack task keeps one handle open per raster it touches for as long as it
+    runs, so descriptors scale with ``threads x rasters`` rather than with
+    either alone. Streaming the 169-raster Landsat archive on 24 threads peaks
+    at ~3,500 open files: harmless against a 1,048,576 limit, and an immediate
+    "Too many open files" against the common default of 1,024.
+
+    Trading threads for descriptors is the safe direction - a slower run beats
+    one that dies partway - but it is worth saying out loud, since raising the
+    limit gets the speed back.
+    """
+    if per_task <= 0:
+        return requested
+    soft = _descriptor_limit()
+    if soft is None:
+        return requested
+
+    budget = int(soft * FD_SHARE) - FD_HEADROOM
+    allowed = max(1, budget // per_task)
+    ceiling = requested if requested is not None else (os.cpu_count() or 1)
+    if allowed >= ceiling:
+        return requested
+
+    log.warning(
+        "Limiting this stage to %d worker thread(s): %d rasters at %d threads "
+        "would hold up to %d files open, over the %d this process may have. "
+        "Raise it (ulimit -n) to run wider.",
+        allowed,
+        per_task,
+        ceiling,
+        ceiling * per_task,
+        soft,
+    )
+    return allowed
 
 
 def positive(values: np.ndarray) -> np.ndarray:
@@ -105,7 +164,7 @@ def zonal_stack_stats(
         )
         for chunk in batches
     ]
-    return _reduce_to_frame(tasks, zones, workers)
+    return _reduce_to_frame(tasks, zones, _fd_safe_workers(workers, len(plan.sources)))
 
 
 def zonal_presence_stats(
@@ -142,7 +201,7 @@ def zonal_presence_stats(
         )
         for chunk in batches
     ]
-    return _reduce_to_frame(tasks, zones, workers)
+    return _reduce_to_frame(tasks, zones, _fd_safe_workers(workers, len(plan.sources)))
 
 
 def zonal_stats(

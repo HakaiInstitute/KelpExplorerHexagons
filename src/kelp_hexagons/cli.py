@@ -20,6 +20,8 @@ from kelp_hexagons.pipeline import (
 )
 from kelp_hexagons.preprocess import extract_band
 
+log = logging.getLogger(__name__)
+
 DEFAULT_CONFIG = Path("sensors.toml")
 
 
@@ -305,6 +307,28 @@ def _cmd_extract_band(args: argparse.Namespace) -> int:
     return 0
 
 
+def _lift_descriptor_limit() -> None:
+    """Raise the open-file soft limit to the hard limit, where that is allowed.
+
+    Streaming a deep raster stack holds one handle open per raster per worker
+    thread, which runs to a few thousand files. Linux almost always ships a
+    soft limit of 1024 against a hard limit in the hundreds of thousands, and
+    raising your own soft limit needs no privileges - so take the headroom
+    rather than making the caller remember `ulimit -n`. Failing is fine: the
+    zonal stage caps its own thread count against whatever limit it ends up
+    with, and merely runs narrower.
+    """
+    try:
+        import resource
+
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        if hard != soft:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (hard, hard))
+            log.debug("Raised the open-file limit from %s to %s", soft, hard)
+    except ImportError, AttributeError, OSError, ValueError:
+        log.debug("Could not raise the open-file limit", exc_info=True)
+
+
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     logging.basicConfig(
@@ -313,6 +337,7 @@ def main(argv: list[str] | None = None) -> int:
         datefmt="%H:%M:%S",
     )
     logging.getLogger("rasterio").setLevel(logging.WARNING)
+    _lift_descriptor_limit()
     return args.func(args)
 
 
