@@ -11,6 +11,7 @@ from rasterio.errors import RasterioIOError
 from kelp_hexagons import rasters
 from kelp_hexagons.config import load_config, sensor_names
 from kelp_hexagons.grid import Grid
+from kelp_hexagons.hexgrid import DEFAULT_KSA, make_grid
 from kelp_hexagons.pipeline import MAX_COMPOSITE_PIXELS, RunOptions, run
 from kelp_hexagons.preprocess import extract_band
 
@@ -83,6 +84,35 @@ def build_parser() -> argparse.ArgumentParser:
     )
     _add_config_args(inspect_parser)
     inspect_parser.set_defaults(func=_cmd_inspect)
+
+    grid_parser = subparsers.add_parser(
+        "make-grid",
+        help="Build a hexagon layer covering the kelp search area.",
+        description=(
+            "Tessellate the kelp search area's extent with regular hexagons of "
+            "the given size, drop the ones that miss the search area, and write "
+            "the result as a FlatGeobuf beside it."
+        ),
+    )
+    grid_parser.add_argument(
+        "area", type=float, help="Area of each hexagon, in square kilometres."
+    )
+    grid_parser.add_argument(
+        "--ksa",
+        type=Path,
+        default=DEFAULT_KSA,
+        help=f"Kelp search area layer (default: {DEFAULT_KSA}).",
+    )
+    grid_parser.add_argument(
+        "-o",
+        "--output",
+        type=Path,
+        help="Output file (default: <ksa dir>/BC_Hex_<area>km2_PotentialKelpArea.fgb).",
+    )
+    grid_parser.add_argument(
+        "--overwrite", action="store_true", help="Replace the output file if it exists."
+    )
+    grid_parser.set_defaults(func=_cmd_make_grid)
 
     prep = subparsers.add_parser(
         "extract-band",
@@ -238,6 +268,17 @@ def _report_union_grid(config) -> None:
         )
     else:
         print(f"  mean composite would be ~{pixels * 2 / 1e9:.1f} GB as int16.")
+
+
+def _cmd_make_grid(args: argparse.Namespace) -> int:
+    path, frame = make_grid(
+        args.area,
+        ksa_path=args.ksa,
+        output_path=args.output,
+        overwrite=args.overwrite,
+    )
+    print(f"Wrote {len(frame)} hexagons of {args.area:g} km2 to {path}")
+    return 0
 
 
 def _cmd_extract_band(args: argparse.Namespace) -> int:

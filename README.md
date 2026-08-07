@@ -65,6 +65,44 @@ source share, e.g. when it is read-only), `--reuse-max-kelp-count` (take
 materialised as single-band files, as the notebook did. It is not required — the
 pipeline reads the `classification` band directly from multi-band inputs.
 
+## Building a hexagon layer
+
+`make-grid` builds a new hexagon layer from scratch, for when you want to
+aggregate at a size the three supplied grids do not cover. Give it the area of
+one hexagon in square kilometres:
+
+```bash
+uv run kelp-hex make-grid 1        # -> data/BC_Hex_1km2_PotentialKelpArea.fgb
+uv run kelp-hex make-grid 0.5      # -> data/BC_Hex_0.5km2_PotentialKelpArea.fgb
+uv run kelp-hex make-grid 2.5 -o /tmp/scratch.fgb --overwrite
+```
+
+It tessellates the extent of the kelp search area (`data/ksa.fgb`, override with
+`--ksa`) with flat-top regular hexagons, drops every hexagon that does not touch
+the search area, and writes the survivors as FlatGeobuf next to the search area,
+named like the existing layers. Output geometry is checked and repaired, so the
+layer is a valid input to `run` as it stands. The layer carries the same fields
+as `BC_Hex_1km2_PotentialKelpArea.fgb`, including the `GRID_ID` (`<row>_<col>`)
+the pipeline keys zones on.
+
+The grids are anchored to the search area's own extent, so a new layer will not
+line up hexagon-for-hexagon with the supplied ones even at a matching size. To
+use one, point the sensor at it: `--hex-file BC_Hex_2km2_PotentialKelpArea.fgb`,
+and revisit that sensor's `min_max_kelp_count` in `sensors.toml` — the floor
+counts pixels, so it has to track the new hexagon size.
+
+Building the full BC grid at 1 km² takes about 8 seconds: 605,642 candidate
+hexagons tessellate the extent, and 37,463 of them survive the filter.
+
+That filter is the one part worth understanding before changing it. The search
+area has features of over two million vertices, and GEOS only consults a
+prepared geometry's index when the prepared geometry is the *left* operand —
+`STRtree.query(..., predicate="intersects")` passes it on the right and so
+rescans every vertex on every test. So `hexgrid._intersecting` takes only
+bounding-box candidates from the tree and runs the exact test itself, grouped by
+search-area feature. Identical answers, about 200x apart: seconds rather than
+the better part of a day.
+
 ## Outputs
 
 Written to `outputs/` (configurable):
