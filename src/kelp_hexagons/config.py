@@ -96,7 +96,7 @@ SENSOR_DEFAULTS: dict[str, SensorDefaults] = {
         annual_subdir=None,
     ),
     "planet": SensorDefaults(
-        hex_file="BC_Hex_1km2_PotentialKelpAreaV2.fgb",
+        hex_file="BC_Hex_1km2_PotentialKelpArea.fgb",
         file_pattern="*detections*",
         force_nodata=None,
         px_scaling_factor=9,  # 3 m pixel = 9 m^2 per present pixel
