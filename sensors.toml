@@ -30,7 +30,7 @@ output_dir = "outputs"
 
 
 [sensors.landsat]
-base_dir = "/mnt/geospatial/Internal/OngoingProjects/Kelp_Explorer/MVP/Landsat_CentralCoast_Inputs/BritishColumbia_quarterly_GeoTIFF_outputs_v01"
+base_dir = "/mnt/geospatial/Internal/OngoingProjects/Kelp_Explorer/MVP/Landsat_CentralCoast_Inputs/BritishColumbia_quarterly_GeoTIFF_outputs_v02"
 # quarterly_dir defaults to <base_dir>/LSMerged_Quarterly
 # annual_dir    defaults to <base_dir>/Annual_Max and is built by the pipeline
 #               from the quarterly rasters (annual maximum per year).
