@@ -166,11 +166,21 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
     print(f"composite scale   {config.composite_scale}")
     print(f"pixel scaling     {config.px_scaling_factor} m2 per unit cover")
     print(f"quarterly QA      {config.quarterly_pass_fail}")
+    print(f"eligibility floor >= {config.min_max_kelp_count} maxKelpCount pixels")
 
-    for label, directory, pattern in (
+    listings = [
         ("quarterly", config.quarterly_dir, config.file_pattern),
         ("annual", config.annual_dir, config.annual_pattern),
-    ):
+    ]
+    if config.presence_from_detections:
+        print(f"kelp present at   >= {config.min_detections} detections")
+        print(f"observed at       >= {config.min_observations} observations")
+        if config.observations_dir is not None:
+            listings.append(
+                ("observation", config.observations_dir, config.observations_pattern)
+            )
+
+    for label, directory, pattern in listings:
         print(f"\n{label} rasters in {directory}:")
         if not directory.exists():
             print("  (directory does not exist)")
@@ -219,7 +229,9 @@ def _report_union_grid(config) -> None:
 
     pixels = grid.width * grid.height
     print(f"  {grid.width} x {grid.height} px = {pixels / 1e9:.1f} Gpx, {grid.crs}")
-    if pixels > MAX_COMPOSITE_PIXELS:
+    if config.presence_from_detections:
+        print("  no composite is built; presence is streamed from the detections.")
+    elif pixels > MAX_COMPOSITE_PIXELS:
         print(
             f"  too large to write as one composite (~{pixels * 2 / 1e9:.0f} GB "
             f"as int16); maxKelpCount will be streamed from the source rasters."

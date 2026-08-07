@@ -11,7 +11,7 @@ bounded regardless of raster size.
 import logging
 from collections import defaultdict
 from collections.abc import Callable, Iterator, Sequence
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -53,6 +53,19 @@ def observed(values: np.ndarray) -> np.ndarray:
     return values >= 0
 
 
+def at_least(threshold: float) -> ValueFn:
+    """1 where a pixel reaches ``threshold``, else 0.
+
+    Used to turn Planet's integer detection and observation counts into the
+    binary layers the hexagon totals are taken over.
+    """
+
+    def reached(values: np.ndarray) -> np.ndarray:
+        return values >= threshold
+
+    return reached
+
+
 def zonal_stack_stats(
     paths: list[Path],
     zones: Zones,
@@ -80,53 +93,56 @@ def zonal_stack_stats(
     Values are scaled and truncated to int16 exactly as the written composite is,
     so both routes agree pixel for pixel.
     """
-    if not paths:
-        raise ValueError("Cannot compute stack statistics without any rasters")
-
-    geometries, tree = zones.for_crs(grid.crs)
-    sources = _stack_sources(paths, preferred_band, force_nodata)
-
-    tiles = list(_tiles(grid.width, grid.height, block))
-    candidates = _candidates_per_tile(tiles, grid.transform, tree)
-
-    jobs = []
-    for tile_index, zone_indices in candidates.items():
-        window = tiles[tile_index]
-        tile_bounds = windows.bounds(window, grid.transform)
-        overlapping = [
-            index
-            for index, source in enumerate(sources)
-            if _intersects(tile_bounds, source.bounds)
-        ]
-        if overlapping:
-            jobs.append((window, zone_indices, overlapping))
-
-    n_zones = len(zones)
-    if not jobs:
-        log.warning("No hexagon overlaps any of the %d rasters", len(paths))
+    plan = _plan_stack(paths, zones, grid, preferred_band, force_nodata, block)
+    if plan is None:
         return _empty_frame(zones)
 
-    log.info(
-        "Streaming %d of %d tiles that hold both hexagons and data",
-        len(jobs),
-        len(tiles),
-    )
-
-    batches = [jobs[i : i + batch] for i in range(0, len(jobs), batch)]
+    n_zones = len(zones)
+    batches = _batches(plan.jobs, batch)
     tasks = [
         delayed(_accumulate_stack)(
-            sources, value_fn, geometries, n_zones, grid, scale, chunk
+            plan.sources, value_fn, plan.geometries, n_zones, grid, scale, chunk
         )
         for chunk in batches
     ]
-    ((counts, sums),) = compute(
-        _tree_reduce(tasks), scheduler="threads", num_workers=workers
-    )
+    return _reduce_to_frame(tasks, zones, workers)
 
-    frame = pl.DataFrame(
-        {zones.id_field: zones.ids, "count": counts[1:], "sum": sums[1:]}
-    )
-    return frame.filter(pl.col("count") > 0)
+
+def zonal_presence_stats(
+    paths: list[Path],
+    zones: Zones,
+    grid: Grid,
+    *,
+    threshold: float,
+    force_nodata: float | None = None,
+    preferred_band: str | None = None,
+    block: int = DEFAULT_BLOCK,
+    batch: int = DEFAULT_BATCH,
+    workers: int | None = None,
+) -> pl.DataFrame:
+    """Per-zone count of pixels that reach ``threshold`` in *any* raster.
+
+    The stack is OR-folded pixel by pixel, so ``sum`` is the number of pixels a
+    hexagon ever held kelp in - Planet's ``maxKelpCount``. ``count`` is the
+    number of pixels with a valid reading in at least one raster.
+
+    Like :func:`zonal_stack_stats` nothing is materialised: each tile is folded
+    in memory and discarded, and tiles that miss every hexagon or every raster
+    are never read.
+    """
+    plan = _plan_stack(paths, zones, grid, preferred_band, force_nodata, block)
+    if plan is None:
+        return _empty_frame(zones)
+
+    n_zones = len(zones)
+    batches = _batches(plan.jobs, batch)
+    tasks = [
+        delayed(_accumulate_presence)(
+            plan.sources, plan.geometries, n_zones, grid, threshold, chunk
+        )
+        for chunk in batches
+    ]
+    return _reduce_to_frame(tasks, zones, workers)
 
 
 def zonal_stats(
@@ -166,31 +182,35 @@ def zonal_stats(
         log.warning("%s does not intersect any hexagon", raster_path.name)
         return _empty_frame(zones)
 
-    batches = [jobs[i : i + batch] for i in range(0, len(jobs), batch)]
     tasks = [
         delayed(_accumulate)(
             raster_path, band, nodata, value_fn, geometries, n_zones, transform, chunk
         )
-        for chunk in batches
+        for chunk in _batches(jobs, batch)
     ]
-    ((counts, sums),) = compute(
-        _tree_reduce(tasks), scheduler="threads", num_workers=workers
-    )
-
-    frame = pl.DataFrame(
-        {
-            zones.id_field: zones.ids,
-            "count": counts[1:],
-            "sum": sums[1:],
-        }
-    )
-    return frame.filter(pl.col("count") > 0)
+    return _reduce_to_frame(tasks, zones, workers)
 
 
 def _empty_frame(zones: Zones) -> pl.DataFrame:
     return pl.DataFrame(
         schema={zones.id_field: pl.String, "count": pl.Int64, "sum": pl.Float64}
     )
+
+
+def _batches(jobs: Sequence, batch: int) -> list[Sequence]:
+    """Split the tile jobs into the units a single dask task handles."""
+    return [jobs[i : i + batch] for i in range(0, len(jobs), batch)]
+
+
+def _reduce_to_frame(tasks: list, zones: Zones, workers: int | None) -> pl.DataFrame:
+    """Fold the delayed partials and label the result with the zone ids."""
+    ((counts, sums),) = compute(
+        _tree_reduce(tasks), scheduler="threads", num_workers=workers
+    )
+    frame = pl.DataFrame(
+        {zones.id_field: zones.ids, "count": counts[1:], "sum": sums[1:]}
+    )
+    return frame.filter(pl.col("count") > 0)
 
 
 def _tiles(width: int, height: int, block: int) -> Iterator[Window]:
@@ -218,6 +238,39 @@ def _candidates_per_tile(
     }
 
 
+def _rasterize_zones(
+    geometries: np.ndarray, zone_indices: np.ndarray, window: Window, transform
+) -> np.ndarray:
+    """Burn the candidate zones onto a tile; 0 means "no zone"."""
+    return np.asarray(
+        features.rasterize(
+            ((geometries[i], int(i) + 1) for i in zone_indices),
+            out_shape=(int(window.height), int(window.width)),
+            transform=windows.transform(window, transform),
+            fill=0,
+            dtype="int32",
+            all_touched=False,
+        )
+    )
+
+
+def _tally(
+    counts: np.ndarray,
+    sums: np.ndarray,
+    flat_zones: np.ndarray,
+    flat_values: np.ndarray,
+    value_fn: ValueFn | None,
+) -> None:
+    """Add one tile's selected pixels to the running per-zone totals."""
+    weights = flat_values if value_fn is None else value_fn(flat_values)
+    counts += np.bincount(flat_zones, minlength=counts.size)
+    sums += np.bincount(
+        flat_zones,
+        weights=np.asarray(weights, dtype=np.float64),
+        minlength=sums.size,
+    )
+
+
 def _accumulate(
     raster_path: Path,
     band: int,
@@ -237,16 +290,7 @@ def _accumulate(
 
     with rasterio.open(raster_path) as src:
         for window, zone_indices in jobs:
-            zone_ids = np.asarray(
-                features.rasterize(
-                    ((geometries[i], int(i) + 1) for i in zone_indices),
-                    out_shape=(int(window.height), int(window.width)),
-                    transform=windows.transform(window, transform),
-                    fill=0,
-                    dtype="int32",
-                    all_touched=False,
-                )
-            )
+            zone_ids = _rasterize_zones(geometries, zone_indices, window, transform)
             in_zone = zone_ids > 0
             if not in_zone.any():
                 continue
@@ -258,15 +302,7 @@ def _accumulate(
             if not valid.any():
                 continue
 
-            flat_zones = zone_ids[valid]
-            flat_values = values[valid]
-            weights = flat_values if value_fn is None else value_fn(flat_values)
-            counts += np.bincount(flat_zones, minlength=n_zones + 1)
-            sums += np.bincount(
-                flat_zones,
-                weights=np.asarray(weights, dtype=np.float64),
-                minlength=n_zones + 1,
-            )
+            _tally(counts, sums, zone_ids[valid], values[valid], value_fn)
 
     return counts, sums
 
@@ -306,27 +342,73 @@ def _intersects(
     return a[0] < b[2] and b[0] < a[2] and a[1] < b[3] and b[1] < a[3]
 
 
-def _accumulate_stack(
-    sources: Sequence[_StackSource],
-    value_fn: ValueFn | None,
-    geometries: np.ndarray,
-    n_zones: int,
-    grid: Grid,
-    scale: float,
-    jobs: Sequence[tuple[Window, np.ndarray, list[int]]],
-) -> tuple[np.ndarray, np.ndarray]:
-    """Average a raster stack tile by tile and accumulate it per zone."""
-    counts = np.zeros(n_zones + 1, dtype=np.int64)
-    sums = np.zeros(n_zones + 1, dtype=np.float64)
+@dataclass(frozen=True)
+class _StackPlan:
+    """The tiles of a raster stack worth reading, and what to read them with."""
 
+    sources: list[_StackSource]
+    geometries: np.ndarray
+    #: (window, zone indices, source indices) per tile that holds both.
+    jobs: list[tuple[Window, np.ndarray, list[int]]]
+
+
+def _plan_stack(
+    paths: list[Path],
+    zones: Zones,
+    grid: Grid,
+    preferred_band: str | None,
+    force_nodata: float | None,
+    block: int,
+) -> _StackPlan | None:
+    """Work out which tiles hold both hexagons and data; ``None`` if none do."""
+    if not paths:
+        raise ValueError("Cannot compute stack statistics without any rasters")
+
+    geometries, tree = zones.for_crs(grid.crs)
+    sources = _stack_sources(paths, preferred_band, force_nodata)
+
+    tiles = list(_tiles(grid.width, grid.height, block))
+    candidates = _candidates_per_tile(tiles, grid.transform, tree)
+
+    jobs = []
+    for tile_index, zone_indices in candidates.items():
+        window = tiles[tile_index]
+        tile_bounds = windows.bounds(window, grid.transform)
+        overlapping = [
+            index
+            for index, source in enumerate(sources)
+            if _intersects(tile_bounds, source.bounds)
+        ]
+        if overlapping:
+            jobs.append((window, zone_indices, overlapping))
+
+    if not jobs:
+        log.warning("No hexagon overlaps any of the %d rasters", len(paths))
+        return None
+
+    log.info(
+        "Streaming %d of %d tiles that hold both hexagons and data",
+        len(jobs),
+        len(tiles),
+    )
+    return _StackPlan(sources=sources, geometries=geometries, jobs=jobs)
+
+
+@contextmanager
+def _aligned_readers(sources: Sequence[_StackSource], grid: Grid):
+    """Yield a reader that pulls a stack source onto the analysis grid.
+
+    Each source is opened at most once per task and stays open until the caller
+    is done with it. The reader returns the tile's values alongside a validity
+    mask, so nodata handling lives in one place.
+    """
     with ExitStack() as stack:
         readers: dict[int, WarpedVRT] = {}
 
-        def reader(index: int) -> WarpedVRT:
-            """Open a source onto the analysis grid, once per task."""
+        def read(index: int, window: Window) -> tuple[np.ndarray, np.ndarray]:
+            source = sources[index]
             vrt = readers.get(index)
             if vrt is None:
-                source = sources[index]
                 dataset = stack.enter_context(rasterio.open(source.path))
                 vrt = stack.enter_context(
                     WarpedVRT(
@@ -341,18 +423,70 @@ def _accumulate_stack(
                     )
                 )
                 readers[index] = vrt
-            return vrt
 
+            values = vrt.read(source.band, window=window).astype("float32")
+            valid = np.isfinite(values)
+            if source.nodata is not None:
+                valid &= values != np.float32(source.nodata)
+            return values, valid
+
+        yield read
+
+
+def _accumulate_presence(
+    sources: Sequence[_StackSource],
+    geometries: np.ndarray,
+    n_zones: int,
+    grid: Grid,
+    threshold: float,
+    jobs: Sequence[tuple[Window, np.ndarray, list[int]]],
+) -> tuple[np.ndarray, np.ndarray]:
+    """OR-fold "reached the threshold" over a raster stack, tile by tile."""
+    counts = np.zeros(n_zones + 1, dtype=np.int64)
+    sums = np.zeros(n_zones + 1, dtype=np.float64)
+
+    with _aligned_readers(sources, grid) as read:
         for window, zone_indices, source_indices in jobs:
-            zone_ids = np.asarray(
-                features.rasterize(
-                    ((geometries[i], int(i) + 1) for i in zone_indices),
-                    out_shape=(int(window.height), int(window.width)),
-                    transform=windows.transform(window, grid.transform),
-                    fill=0,
-                    dtype="int32",
-                    all_touched=False,
-                )
+            zone_ids = _rasterize_zones(
+                geometries, zone_indices, window, grid.transform
+            )
+            in_zone = zone_ids > 0
+            if not in_zone.any():
+                continue
+
+            observed_here = np.zeros(zone_ids.shape, dtype=bool)
+            present = np.zeros(zone_ids.shape, dtype=bool)
+            for index in source_indices:
+                values, valid = read(index, window)
+                observed_here |= valid
+                present |= valid & (values >= threshold)
+
+            selected = in_zone & observed_here
+            if not selected.any():
+                continue
+
+            _tally(counts, sums, zone_ids[selected], present[selected], None)
+
+    return counts, sums
+
+
+def _accumulate_stack(
+    sources: Sequence[_StackSource],
+    value_fn: ValueFn | None,
+    geometries: np.ndarray,
+    n_zones: int,
+    grid: Grid,
+    scale: float,
+    jobs: Sequence[tuple[Window, np.ndarray, list[int]]],
+) -> tuple[np.ndarray, np.ndarray]:
+    """Average a raster stack tile by tile and accumulate it per zone."""
+    counts = np.zeros(n_zones + 1, dtype=np.int64)
+    sums = np.zeros(n_zones + 1, dtype=np.float64)
+
+    with _aligned_readers(sources, grid) as read:
+        for window, zone_indices, source_indices in jobs:
+            zone_ids = _rasterize_zones(
+                geometries, zone_indices, window, grid.transform
             )
             in_zone = zone_ids > 0
             if not in_zone.any():
@@ -361,12 +495,7 @@ def _accumulate_stack(
             total: np.ndarray | None = None
             count: np.ndarray | None = None
             for index in source_indices:
-                source = sources[index]
-                values = reader(index).read(source.band, window=window)
-                values = values.astype("float32")
-                valid = np.isfinite(values)
-                if source.nodata is not None:
-                    valid &= values != np.float32(source.nodata)
+                values, valid = read(index, window)
                 contribution = np.where(valid, values, np.float32(0))
                 total = contribution if total is None else total + contribution
                 count = valid.astype(np.int32) if count is None else count + valid
@@ -387,15 +516,7 @@ def _accumulate_stack(
             )
             values = np.clip(np.trunc(mean * scale), INT16_MIN, INT16_MAX)
 
-            flat_zones = zone_ids[selected]
-            flat_values = values[selected]
-            weights = flat_values if value_fn is None else value_fn(flat_values)
-            counts += np.bincount(flat_zones, minlength=n_zones + 1)
-            sums += np.bincount(
-                flat_zones,
-                weights=np.asarray(weights, dtype=np.float64),
-                minlength=n_zones + 1,
-            )
+            _tally(counts, sums, zone_ids[selected], values[selected], value_fn)
 
     return counts, sums
 

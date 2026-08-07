@@ -8,6 +8,21 @@
 # (the same root the DVC remote uses). It is the old H: drive: the Windows
 # H:\Internal\... in the original ArcPy notebook is /mnt/geospatial/Internal/...
 # here. Adjust the mount point if yours differs.
+#
+# min_max_kelp_count is the eligibility floor: hexagons holding fewer than this
+# many "ever kelp" pixels are dropped from the outputs. It is required, and is
+# per sensor because it counts pixels, so it has to track both pixel size and
+# hexagon size. The original ArcPy notebook used 75 for everything, but 75 was
+# derived from Landsat. Each sensor below holds the same 0.675% of its hexagon:
+#
+#     sensor   hexagon   pixel   px/hexagon   0.675%
+#     landsat   10 km2    30 m       11,111       75
+#     s2         4 km2    10 m       40,000      270
+#     planet     1 km2     3 m      111,111      750
+#
+# Holding the absolute area constant instead (75 x 900 m2 = 67,500 m2) would
+# demand 6.75% of a Planet hexagon - ten times Landsat's kelp density - and
+# would cull good habitat purely because the grid got finer.
 
 [defaults]
 hex_dir = "data"
@@ -19,6 +34,7 @@ base_dir = "/mnt/geospatial/Internal/OngoingProjects/Kelp_Explorer/MVP/Landsat_C
 # quarterly_dir defaults to <base_dir>/LSMerged_Quarterly
 # annual_dir    defaults to <base_dir>/Annual_Max and is built by the pipeline
 #               from the quarterly rasters (annual maximum per year).
+min_max_kelp_count = 75
 
 
 [sensors.s2]
@@ -27,9 +43,17 @@ base_dir = "/mnt/geospatial/Internal/OngoingProjects/SKeMa/quarterly_kelp_maps"
 # S2 has no annual-raster convention, so annual_dir must be set explicitly.
 # The notebook left this as a placeholder - point it at the real location.
 annual_dir = "/mnt/geospatial/Internal/OngoingProjects/SKeMa/annual_kelp_maps"
+min_max_kelp_count = 270
 
 
 [sensors.planet]
 base_dir = "/mnt/geospatial/Internal/OngoingProjects/Kelp_Explorer/BC_Planet_Kelp_Datasets"
-# Planet uses the same rasters for both the composite and the annual totals,
-# so quarterly_dir and annual_dir both default to base_dir.
+# Planet reads integer *detections* rasters (one per region per year, e.g.
+# 2024q3_North_Coast_kelp_detections_cog.tif) and calls a pixel kelp when it was
+# detected at least min_detections times. Coverage comes from the companion
+# *observations* rasters (2024q3_Haida_Gwaii_observations_cog.tif), which sit in
+# the same folder unless observations_dir says otherwise. quarterly_dir,
+# annual_dir and observations_dir all default to base_dir.
+# min_detections = 3
+# min_observations = 3
+min_max_kelp_count = 750

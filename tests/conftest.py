@@ -77,6 +77,27 @@ def base_percent() -> np.ndarray:
     return values
 
 
+@pytest.fixture
+def base_detections() -> np.ndarray:
+    """Planet detection counts, giving each zone the same maxKelpCount as above.
+
+    A: 100 pixels detected 5 times            -> eligible
+    B:  80 pixels detected 3 times            -> eligible (exactly at the bar)
+        20 pixels detected 2 times            -> below the bar, must not count
+    C:  50 pixels detected 4 times            -> below the 75 pixel cutoff
+    D:   0 pixels detected                    -> below the cutoff
+    """
+    values = np.zeros((SIZE, SIZE), dtype=np.int16)
+    rows, cols = ZONE_SLICES["A"]
+    values[rows, cols] = 5
+    rows, cols = ZONE_SLICES["B"]
+    values[rows.start : rows.start + 8, cols] = 3
+    values[rows.start + 8 : rows.stop, cols] = 2
+    rows, cols = ZONE_SLICES["C"]
+    values[rows.start : rows.start + 5, cols] = 4
+    return values
+
+
 def write_raster(
     path: Path,
     values: np.ndarray,

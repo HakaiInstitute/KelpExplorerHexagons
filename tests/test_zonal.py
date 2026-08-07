@@ -230,3 +230,126 @@ def test_stack_stats_spans_disjoint_regional_tiles(tmp_path, zones):
     # Zone A sits entirely in region 0, zone B entirely in region 1.
     assert actual["A"] == (100, 40.0 * 100)
     assert actual["B"] == (100, 70.0 * 100)
+
+
+# --- Presence over a stack (Planet's maxKelpCount) --------------------------
+
+
+def reference_presence(paths, threshold, block_shape):
+    """Brute-force "reached the threshold in any raster", over the whole grid."""
+    import rasterio
+
+    present = np.zeros(block_shape, dtype=bool)
+    seen = np.zeros(block_shape, dtype=bool)
+    for path in paths:
+        with rasterio.open(path) as src:
+            values = src.read(1).astype("float32")
+            nodata = src.nodata
+        valid = np.isfinite(values)
+        if nodata is not None:
+            valid &= values != np.float32(nodata)
+        seen |= valid
+        present |= valid & (values >= threshold)
+    return present, seen
+
+
+@pytest.mark.parametrize("block", [3, 8, 1024])
+def test_presence_stats_matches_reference(tmp_path, zones, block):
+    """A pixel counts once it clears the threshold in any single year."""
+    from rasterio import features
+
+    from kelp_hexagons.grid import Grid
+    from kelp_hexagons.zonal import zonal_presence_stats
+
+    rng = np.random.default_rng(7)
+    paths = []
+    for index in range(4):
+        values = rng.integers(0, 6, size=(SIZE, SIZE)).astype(np.int16)
+        values[rng.random(values.shape) < 0.2] = -9999
+        paths.append(
+            write_raster(
+                tmp_path / f"detections{index}.tif",
+                values,
+                nodata=-9999,
+                dtype="int16",
+            )
+        )
+
+    grid = Grid.union(paths)
+    present, seen = reference_presence(paths, 3, (SIZE, SIZE))
+
+    geometries, _ = zones.for_crs(grid.crs)
+    zone_ids = features.rasterize(
+        ((geom, i + 1) for i, geom in enumerate(geometries)),
+        out_shape=(SIZE, SIZE),
+        transform=grid.transform,
+        fill=0,
+        dtype="int32",
+        all_touched=False,
+    )
+    expected = {}
+    for index, name in enumerate(zones.ids, start=1):
+        in_zone = (zone_ids == index) & seen
+        if not in_zone.any():
+            continue
+        expected[name] = (int(in_zone.sum()), float(present[in_zone].sum()))
+
+    actual = as_dict(
+        zonal_presence_stats(paths, zones, grid, threshold=3, block=block, batch=2)
+    )
+    assert actual == expected
+
+
+def test_presence_is_a_union_not_a_mean(tmp_path, zones):
+    """One good year is enough; averaging would wash it out."""
+    from kelp_hexagons.grid import Grid
+    from kelp_hexagons.zonal import zonal_presence_stats
+
+    paths = []
+    for index in range(4):
+        values = np.zeros((SIZE, SIZE), dtype=np.int16)
+        if index == 0:
+            rows, cols = ZONE_SLICES["A"]
+            values[rows, cols] = 4
+        paths.append(
+            write_raster(
+                tmp_path / f"year{index}.tif", values, nodata=-9999, dtype="int16"
+            )
+        )
+
+    grid = Grid.union(paths)
+    actual = as_dict(zonal_presence_stats(paths, zones, grid, threshold=3, block=6))
+    # The mean over four years would be 1, below the threshold; the union is 100.
+    assert actual["A"] == (100, 100.0)
+    assert actual["B"] == (100, 0.0)
+
+
+def test_presence_skips_rasters_that_miss_every_zone(tmp_path, zones):
+    """A raster off to one side contributes nothing and does not raise."""
+    from affine import Affine
+    from conftest import ORIGIN_X, ORIGIN_Y, RES
+
+    from kelp_hexagons.grid import Grid
+    from kelp_hexagons.zonal import zonal_presence_stats
+
+    # Beyond the hexagons but still on the same grid, so the union stays small.
+    far_away = Affine(RES, 0.0, ORIGIN_X + 3 * SIZE * RES, 0.0, -RES, ORIGIN_Y)
+    overlapping = write_raster(
+        tmp_path / "here.tif",
+        np.full((SIZE, SIZE), 3, dtype=np.int16),
+        nodata=-9999,
+        dtype="int16",
+    )
+    elsewhere = write_raster(
+        tmp_path / "elsewhere.tif",
+        np.full((10, 10), 9, dtype=np.int16),
+        nodata=-9999,
+        dtype="int16",
+        transform=far_away,
+    )
+
+    paths = [overlapping, elsewhere]
+    actual = as_dict(
+        zonal_presence_stats(paths, zones, Grid.union(paths), threshold=3, block=8)
+    )
+    assert actual["A"] == (100, 100.0)

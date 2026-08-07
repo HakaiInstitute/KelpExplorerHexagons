@@ -1,5 +1,7 @@
 """Sensor configuration: defaults, TOML resolution and override precedence."""
 
+from pathlib import Path
+
 import pytest
 
 from kelp_hexagons.config import load_config, sensor_names
@@ -11,14 +13,20 @@ output_dir = "results"
 
 [sensors.landsat]
 base_dir = "rasters/landsat"
+min_max_kelp_count = 75
 
 [sensors.s2]
 base_dir = "rasters/s2"
 annual_dir = "rasters/s2_annual"
+min_max_kelp_count = 270
 
 [sensors.planet]
 base_dir = "rasters/planet"
+min_max_kelp_count = 750
 """
+
+#: The config the pipeline actually ships with, as opposed to the fixture above.
+SHIPPED_CONFIG = Path(__file__).resolve().parents[1] / "sensors.toml"
 
 
 @pytest.fixture
@@ -60,8 +68,56 @@ def test_planet_reuses_the_base_dir_for_both_stages(config_file, tmp_path):
     assert config.quarterly_dir == tmp_path / "rasters/planet"
     assert config.annual_dir == tmp_path / "rasters/planet"
     assert config.hex_path.name == "BC_Hex_1km2_PotentialKelpArea.json"
-    assert config.file_pattern == "*fraction*"
+    assert config.file_pattern == "*detections*"
     assert config.px_scaling_factor == 9
+
+
+def test_planet_reads_detections_and_observations(config_file, tmp_path):
+    config = load_config("planet", config_file)
+    assert config.presence_from_detections is True
+    assert config.observations_dir == tmp_path / "rasters/planet"
+    assert config.observations_pattern == "*observations*"
+    assert config.min_detections == 3
+    assert config.min_observations == 3
+
+
+def test_planet_thresholds_can_be_overridden(config_file):
+    config = load_config("planet", config_file, overrides={"min_detections": 5})
+    assert config.min_detections == 5
+    assert config.min_observations == 3
+
+
+def test_shipped_config_scales_the_floor_with_pixel_and_hexagon_size():
+    """Every sensor in sensors.toml keeps hexagons holding the same 0.675%.
+
+    75 px of 11,111 (Landsat 10 km2 / 30 m) = 0.675%; the same fraction of
+    40,000 px (S2 4 km2 / 10 m) is 270 and of 111,111 px (Planet 1 km2 / 3 m)
+    is 750. Reading the shipped file rather than a fixture keeps the numbers
+    honest: they live in the TOML, so that is what has to be right.
+    """
+    expected = {"landsat": 75, "s2": 270, "planet": 750}
+    for sensor, threshold in expected.items():
+        assert load_config(sensor, SHIPPED_CONFIG).min_max_kelp_count == threshold
+
+
+def test_eligibility_floor_can_be_overridden(config_file):
+    config = load_config("planet", config_file, overrides={"min_max_kelp_count": 500})
+    assert config.min_max_kelp_count == 500
+
+
+def test_an_unset_eligibility_floor_is_rejected(tmp_path):
+    """Never inherit another sensor's floor - it counts pixels, so it is wrong."""
+    path = tmp_path / "sensors.toml"
+    path.write_text('[sensors.planet]\nbase_dir = "rasters/planet"\n')
+    with pytest.raises(ValueError, match="min_max_kelp_count is not configured"):
+        load_config("planet", path)
+
+
+def test_the_other_sensors_do_not_use_detections(config_file):
+    for sensor in ("landsat", "s2"):
+        config = load_config(sensor, config_file)
+        assert config.presence_from_detections is False
+        assert config.observations_dir is None
 
 
 def test_overrides_beat_the_toml(config_file, tmp_path):

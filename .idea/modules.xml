@@ -2,7 +2,7 @@
 <project version="4">
   <component name="ProjectModuleManager">
     <modules>
-      <module fileurl="file://$PROJECT_DIR$/.idea/KelpExplorerHexagons.iml" filepath="$PROJECT_DIR$/.idea/KelpExplorerHexagons.iml" />
+      <module fileurl="file://$PROJECT_DIR$/.idea/kelpexplorerhexagons.iml" filepath="$PROJECT_DIR$/.idea/kelpexplorerhexagons.iml" />
     </modules>
   </component>
 </project>
