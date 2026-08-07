@@ -44,7 +44,7 @@ def test_landsat_paths_follow_the_notebook_layout(config_file, tmp_path):
     config = load_config("landsat", config_file)
     assert config.quarterly_dir == tmp_path / "rasters/landsat/LSMerged_Quarterly"
     assert config.annual_dir == tmp_path / "rasters/landsat/Annual_Max"
-    assert config.hex_path == tmp_path / "layers/BC_Hex_10km2_PotentialKelpArea.json"
+    assert config.hex_path == tmp_path / "layers/BC_Hex_10km2_PotentialKelpArea.fgb"
     assert config.output_dir == tmp_path / "results"
     assert config.px_scaling_factor == 9
     assert config.force_nodata == -128
@@ -67,7 +67,7 @@ def test_planet_reuses_the_base_dir_for_both_stages(config_file, tmp_path):
     config = load_config("planet", config_file)
     assert config.quarterly_dir == tmp_path / "rasters/planet"
     assert config.annual_dir == tmp_path / "rasters/planet"
-    assert config.hex_path.name == "BC_Hex_1km2_PotentialKelpArea.json"
+    assert config.hex_path.name == "BC_Hex_1km2_PotentialKelpArea.fgb"
     assert config.file_pattern == "*detections*"
     assert config.px_scaling_factor == 9
 
