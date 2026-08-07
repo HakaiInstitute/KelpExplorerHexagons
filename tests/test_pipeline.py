@@ -632,3 +632,48 @@ def test_composite_never_ignores_an_existing_composite(
     assert result.mean_raster is None
     counts = dict(zip(result.max_kelp["GRID_ID"], result.max_kelp["maxKelpCount"]))
     assert counts == {"A": 100, "B": 80, "C": 50, "D": 0}
+
+
+def test_derived_annual_maxima_are_read_with_their_own_nodata(
+    hex_path, tmp_path, base_percent
+):
+    """Landsat's annual maxima are derived, so the sensor's -128 must not apply.
+
+    max_composite writes int16 with composite.INT_NODATA (-32768). Forcing the
+    source sensor's -128 when reading them back leaves that fill looking like
+    valid data, and it is summed straight into the kelp area: a hexagon with
+    2,000 fill pixels reports -589,816,800 m2 of kelp.
+    """
+    quarterly = tmp_path / "quarterly"
+    annual = tmp_path / "annual"
+    annual.mkdir(parents=True, exist_ok=True)
+
+    rows, cols = ZONE_SLICES["A"]
+    for year in (2015, 2016):
+        for month in (1, 4, 7, 10):
+            values = base_percent.copy()
+            # Permanently unobserved in every quarter, so the annual maximum is
+            # nodata here too - which the real BC-wide rasters are almost
+            # everywhere, being masked to the potential kelp area.
+            values[rows.start : rows.start + 2, cols] = -128
+            write_raster(
+                quarterly / f"BritishColumbia_LSmerged_{year}-{month:02d}-01.tif",
+                values,
+                nodata=-128,
+                dtype="int16",
+            )
+
+    config = build_config(
+        "landsat",
+        hex_path,
+        tmp_path,
+        quarterly_dir=str(quarterly),
+        annual_dir=str(annual),
+    )
+    result = run(config, OPTIONS)
+
+    # A loses its two masked rows: 80 pixels at 50% cover, 9 m2 per unit.
+    areas = annual_lookup(result.annual)
+    assert areas[("A", 2015)] == pytest.approx(50 * 80 * 9)
+    assert areas[("A", 2016)] == pytest.approx(50 * 80 * 9)
+    assert all(area is None or area >= 0 for area in areas.values())

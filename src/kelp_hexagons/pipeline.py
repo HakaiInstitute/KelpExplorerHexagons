@@ -543,6 +543,13 @@ def _annual_sums(
         else None
     )
 
+    # force_nodata describes the *source* rasters. Landsat's annual maxima are
+    # not source rasters - the pipeline derives them, writing int16 with
+    # composite.INT_NODATA - so forcing the sensor's -128 onto them would leave
+    # the real -32768 fill looking like valid data, and it would be summed:
+    # 2,000 fill pixels in a hexagon come to -589,816,800 m2 of "kelp".
+    annual_nodata = None if config.derive_annual_max else config.force_nodata
+
     frames = []
     for index, ref in enumerate(annual_refs, start=1):
         log.info("[%d/%d] annual %s", index, len(annual_refs), ref.path.name)
@@ -550,7 +557,7 @@ def _annual_sums(
             ref.path,
             zones,
             value_fn=value_fn,
-            force_nodata=config.force_nodata,
+            force_nodata=annual_nodata,
             preferred_band=config.preferred_band,
             block=options.block,
             batch=options.batch,
