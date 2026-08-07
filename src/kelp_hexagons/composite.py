@@ -7,6 +7,7 @@ by block.
 """
 
 import logging
+import os
 import threading
 from contextlib import ExitStack
 from pathlib import Path
@@ -185,17 +186,32 @@ def _to_int16(values: xr.DataArray) -> xr.DataArray:
 
 
 def _write(values: xr.DataArray, grid: Grid, out_path: Path) -> None:
-    """Write a lazy DataArray to a tiled GeoTIFF, one dask block at a time."""
+    """Write a lazy DataArray to a tiled GeoTIFF, one dask block at a time.
+
+    Written to a temporary sibling and renamed on success. A composite takes
+    minutes to build, so a run that is interrupted or killed part-way through
+    would otherwise leave a fully-sized file holding only the blocks that made
+    it to disk - and the reuse check would happily feed that to the next run,
+    which then reports "no hexagon reached the minimum maxKelpCount" rather
+    than the truncation that actually caused it.
+    """
     values = values.rio.write_crs(grid.crs).rio.write_transform(grid.transform)
     values = values.rio.write_nodata(INT_NODATA)
-    values.rio.to_raster(
-        out_path,
-        dtype="int16",
-        tiled=True,
-        blockxsize=512,
-        blockysize=512,
-        compress="DEFLATE",
-        predictor=2,
-        BIGTIFF="IF_SAFER",
-        lock=threading.Lock(),
-    )
+    # The suffix has to stay put: GDAL picks the driver off the extension.
+    partial = out_path.with_name(f"{out_path.stem}.partial{out_path.suffix}")
+    try:
+        values.rio.to_raster(
+            partial,
+            dtype="int16",
+            tiled=True,
+            blockxsize=512,
+            blockysize=512,
+            compress="DEFLATE",
+            predictor=2,
+            BIGTIFF="IF_SAFER",
+            lock=threading.Lock(),
+        )
+        os.replace(partial, out_path)
+    except BaseException:
+        partial.unlink(missing_ok=True)
+        raise

@@ -27,6 +27,7 @@ from pathlib import Path
 
 import geopandas as gpd
 import polars as pl
+import rasterio
 
 from kelp_hexagons import composite, rasters, zonal
 from kelp_hexagons.config import (
@@ -56,6 +57,18 @@ ANNUAL_MAX_TEMPLATE = "BritishColumbia_LSmerged_{year}_annual.tif"
 #: streams maxKelpCount instead. Landsat over BC is ~0.7 Gpx and stays on disk;
 #: Planet's regional stack spans ~67 Gpx (134 GB) and must be streamed.
 MAX_COMPOSITE_PIXELS = 2_000_000_000
+
+#: Above this many input rasters, "auto" streams as well, however small the grid.
+#:
+#: mean_composite folds the whole stack into a single dask graph, so every input
+#: contributes a chunk-sized buffer per output block in flight. Peak memory is
+#: roughly ``threads * rasters * chunk^2 * 4 bytes``, which at the defaults
+#: (24 threads, 1024 px chunks) is ~100 MB per raster - independent of how big
+#: the rasters are. The full Landsat archive is 169 quarterly rasters over a
+#: mere 0.5 Gpx grid, which clears MAX_COMPOSITE_PIXELS comfortably and still
+#: needs ~28 GB. The streaming path folds tile by tile instead and is flat in
+#: the stack depth, so deep stacks go that way.
+MAX_COMPOSITE_RASTERS = 32
 
 
 @dataclass
@@ -189,14 +202,14 @@ def _build_mean_composite(
         return None
 
     out_path = config.mean_raster_path
-    if options.reuse_intermediates and out_path.exists():
-        log.info("Reusing existing mean composite: %s", out_path)
-        return out_path
-
     pixels = grid.width * grid.height
-    if options.composite == "never" or (
-        options.composite == "auto" and pixels > MAX_COMPOSITE_PIXELS
-    ):
+    too_wide = pixels > MAX_COMPOSITE_PIXELS
+    too_deep = len(quarterly) > MAX_COMPOSITE_RASTERS
+
+    # Checked before the reuse branch: "never" means the run does not read a
+    # composite either. Consulting one anyway makes the flag a no-op on exactly
+    # the runs it exists to rescue - the ones whose last attempt did not finish.
+    if options.composite == "never" or (options.composite == "auto" and too_wide):
         log.info(
             "Skipping the mean composite (%.1f Gpx, ~%.0f GB as int16); "
             "maxKelpCount will be streamed from the %d source rasters instead. "
@@ -206,6 +219,29 @@ def _build_mean_composite(
             len(quarterly),
         )
         return None
+    if options.composite == "auto" and too_deep:
+        log.info(
+            "Skipping the mean composite: %d rasters exceeds the %d that can be "
+            "folded into one graph without running out of memory (the grid "
+            "itself, at %.1f Gpx, is not the problem). maxKelpCount will be "
+            "streamed instead, which gives identical counts. Pass "
+            "--composite always to force writing the file.",
+            len(quarterly),
+            MAX_COMPOSITE_RASTERS,
+            pixels / 1e9,
+        )
+        return None
+
+    if options.reuse_intermediates and out_path.exists():
+        mismatch = _grid_mismatch(out_path, grid)
+        if mismatch is None:
+            log.info("Reusing existing mean composite: %s", out_path)
+            return out_path
+        log.warning(
+            "Ignoring the existing mean composite %s: %s. Rebuilding it.",
+            out_path,
+            mismatch,
+        )
 
     return composite.mean_composite(
         quarterly,
@@ -216,6 +252,29 @@ def _build_mean_composite(
         preferred_band=config.preferred_band,
         chunk=options.chunk,
     )
+
+
+def _grid_mismatch(path: Path, grid: Grid) -> str | None:
+    """Why ``path`` cannot stand in for a composite on ``grid``; ``None`` if it can.
+
+    A composite left over from a different extent, CRS or version of the inputs
+    is not an error the run can otherwise notice: it is read happily and simply
+    yields the wrong counts. Cheap to check, so check it.
+    """
+    try:
+        with rasterio.open(path) as src:
+            if src.crs != grid.crs:
+                return f"it is {src.crs}, but the analysis grid is {grid.crs}"
+            if (src.width, src.height) != (grid.width, grid.height):
+                return (
+                    f"it is {src.width}x{src.height} px, but the analysis grid "
+                    f"is {grid.width}x{grid.height} px"
+                )
+            if not src.transform.almost_equals(grid.transform, precision=1e-6):
+                return "its pixel grid is offset from the analysis grid"
+    except rasterio.RasterioIOError as error:
+        return f"it could not be opened ({error})"
+    return None
 
 
 def _max_kelp_count(

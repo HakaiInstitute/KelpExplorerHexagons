@@ -12,7 +12,12 @@ from kelp_hexagons import rasters
 from kelp_hexagons.config import load_config, sensor_names
 from kelp_hexagons.grid import Grid
 from kelp_hexagons.hexgrid import DEFAULT_KSA, make_grid
-from kelp_hexagons.pipeline import MAX_COMPOSITE_PIXELS, RunOptions, run
+from kelp_hexagons.pipeline import (
+    MAX_COMPOSITE_PIXELS,
+    MAX_COMPOSITE_RASTERS,
+    RunOptions,
+    run,
+)
 from kelp_hexagons.preprocess import extract_band
 
 DEFAULT_CONFIG = Path("sensors.toml")
@@ -265,6 +270,12 @@ def _report_union_grid(config) -> None:
         print(
             f"  too large to write as one composite (~{pixels * 2 / 1e9:.0f} GB "
             f"as int16); maxKelpCount will be streamed from the source rasters."
+        )
+    elif len(paths) > MAX_COMPOSITE_RASTERS:
+        print(
+            f"  {len(paths)} rasters is too deep a stack to composite in one "
+            f"pass (the limit is {MAX_COMPOSITE_RASTERS}); maxKelpCount will be "
+            f"streamed from the source rasters instead."
         )
     else:
         print(f"  mean composite would be ~{pixels * 2 / 1e9:.1f} GB as int16.")

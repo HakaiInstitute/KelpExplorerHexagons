@@ -488,3 +488,147 @@ def test_auto_skips_the_composite_for_oversized_grids(hex_path, tmp_path, fracti
     assert not config.mean_raster_path.exists()
     counts = dict(zip(result.max_kelp["GRID_ID"], result.max_kelp["maxKelpCount"]))
     assert counts == {"A": 100, "B": 80, "C": 50, "D": 0}
+
+
+# --- Composite sizing and reuse --------------------------------------------
+
+
+def test_auto_skips_the_composite_for_deep_stacks(hex_path, tmp_path, base_percent):
+    """'auto' must also back off when the stack is deep, not just when it is wide.
+
+    mean_composite folds every input into one dask graph, so peak memory tracks
+    the number of rasters rather than their size. The real Landsat archive is
+    169 quarterly rasters over a 0.5 Gpx grid - small enough to pass the pixel
+    ceiling and still large enough to exhaust 31 GB of RAM.
+    """
+    quarterly = tmp_path / "quarterly"
+    annual = tmp_path / "annual"
+    annual.mkdir(parents=True, exist_ok=True)
+    years = range(2010, 2019)  # 9 years x 4 quarters = 36 rasters
+    for year in years:
+        for month in (1, 4, 7, 10):
+            write_raster(
+                quarterly / f"BritishColumbia_LSmerged_{year}-{month:02d}-01.tif",
+                base_percent.copy(),
+                nodata=-128,
+                dtype="int16",
+            )
+
+    def landsat(output_dir):
+        return build_config(
+            "landsat",
+            hex_path,
+            output_dir,
+            quarterly_dir=str(quarterly),
+            annual_dir=str(tmp_path / output_dir.name / "annual"),
+        )
+
+    streamed = run(
+        landsat(tmp_path / "streamed"), RunOptions(block=8, chunk=8, composite="auto")
+    )
+    assert streamed.mean_raster is None
+
+    # ... and the counts must be exactly what the composite route would give.
+    written = run(
+        landsat(tmp_path / "written"), RunOptions(block=8, chunk=8, composite="always")
+    )
+    assert written.mean_raster is not None
+    assert dict(
+        zip(streamed.max_kelp["GRID_ID"], streamed.max_kelp["maxKelpCount"])
+    ) == dict(zip(written.max_kelp["GRID_ID"], written.max_kelp["maxKelpCount"]))
+    assert annual_lookup(streamed.annual) == annual_lookup(written.annual)
+
+
+def test_a_composite_from_another_grid_is_rebuilt(hex_path, tmp_path, landsat_dirs):
+    """A leftover composite that does not match the analysis grid must not be reused.
+
+    Nothing downstream can notice the substitution: the wrong raster is read
+    happily and simply yields the wrong counts.
+    """
+    quarterly, annual = landsat_dirs
+    config = build_config(
+        "landsat",
+        hex_path,
+        tmp_path,
+        quarterly_dir=str(quarterly),
+        annual_dir=str(annual),
+    )
+    config.output_dir.mkdir(parents=True, exist_ok=True)
+    # Same CRS and origin, half the extent - as if the inputs had been swapped
+    # for a wider version between runs.
+    write_raster(
+        config.mean_raster_path,
+        np.zeros((SIZE // 2, SIZE // 2), dtype=np.int16),
+        nodata=-32768,
+        dtype="int16",
+    )
+
+    result = run(config, OPTIONS)
+
+    counts = dict(zip(result.max_kelp["GRID_ID"], result.max_kelp["maxKelpCount"]))
+    assert counts == {"A": 100, "B": 80, "C": 50, "D": 0}
+
+
+def test_an_interrupted_composite_leaves_nothing_to_reuse(tmp_path, monkeypatch):
+    """A composite killed mid-write must not survive for the next run to pick up.
+
+    This is what turned an out-of-memory kill into a silent wrong answer: the
+    truncated file was fully sized, so it was reused, and the run that followed
+    failed with "no hexagon reached the minimum maxKelpCount" instead.
+    """
+    from rioxarray.raster_array import RasterArray
+
+    from kelp_hexagons import composite
+    from kelp_hexagons.grid import Grid
+
+    source = write_raster(
+        tmp_path / "source.tif",
+        np.ones((SIZE, SIZE), dtype=np.int16),
+        nodata=-128,
+        dtype="int16",
+    )
+
+    def killed(self, path, **kwargs):
+        Path(path).write_bytes(b"a partly written raster")
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(RasterArray, "to_raster", killed)
+
+    out_path = tmp_path / "mean_landsat_int.tif"
+    with pytest.raises(KeyboardInterrupt):
+        composite.mean_composite([source], Grid.union([source]), out_path)
+
+    assert not out_path.exists()
+    assert list(tmp_path.glob("*.partial.*")) == []
+
+
+def test_composite_never_ignores_an_existing_composite(
+    hex_path, tmp_path, landsat_dirs
+):
+    """'never' must stream, not quietly read a composite that happens to be there.
+
+    The flag exists to rescue runs whose last attempt did not finish, which are
+    precisely the runs with a half-written composite on disk.
+    """
+    quarterly, annual = landsat_dirs
+    config = build_config(
+        "landsat",
+        hex_path,
+        tmp_path,
+        quarterly_dir=str(quarterly),
+        annual_dir=str(annual),
+    )
+    config.output_dir.mkdir(parents=True, exist_ok=True)
+    # Right grid, wrong contents - what an interrupted write leaves behind.
+    write_raster(
+        config.mean_raster_path,
+        np.full((SIZE, SIZE), -32768, dtype=np.int16),
+        nodata=-32768,
+        dtype="int16",
+    )
+
+    result = run(config, RunOptions(block=8, chunk=8, workers=2, composite="never"))
+
+    assert result.mean_raster is None
+    counts = dict(zip(result.max_kelp["GRID_ID"], result.max_kelp["maxKelpCount"]))
+    assert counts == {"A": 100, "B": 80, "C": 50, "D": 0}

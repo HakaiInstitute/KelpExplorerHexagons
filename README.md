@@ -230,10 +230,24 @@ Planet always takes the streaming route, since presence is a per-year threshold 
 For the sensors that do composite, both routes are verified to produce identical counts (`tests/test_zonal.py`), including the truncation to int16 that decides borderline pixels. Control it with:
 
 ```bash
---composite auto     # default: skip once the grid exceeds ~2 Gpx
+--composite auto     # default: skip once the grid exceeds ~2 Gpx or the stack 32 rasters
 --composite always   # force the file, whatever the size
 --composite never    # always stream
 ```
+
+A **deep** stack is skipped for a different reason than a wide one. The composite
+folds every input into a single dask graph, so each raster contributes a
+chunk-sized buffer per output block in flight and peak memory tracks the *number*
+of rasters, not their size — roughly `threads × rasters × chunk² × 4 bytes`, or
+about 100 MB per raster at the defaults. The full Landsat archive is 169 quarterly
+rasters over a grid of only 0.5 Gpx: comfortably under the pixel ceiling, and
+still enough to need ~28 GB. So `auto` streams past 32 rasters as well.
+
+An existing composite is only reused if its CRS, size and transform match the
+analysis grid; one left over from a different extent is rebuilt rather than
+silently believed. Composites are written to a `.partial.tif` and renamed on
+success, so a run that is interrupted or killed part-way leaves nothing behind
+for the next run to pick up.
 
 `kelp-hex inspect` reports each raster's CRS, dimensions, pixel size and nodata, plus the resulting union grid and whether it can be written — worth checking before a first run on a new dataset. Regional rasters **must share a CRS and pixel size**; `inspect` will say so if they do not.
 
@@ -252,9 +266,15 @@ it is what you want.
 Full run over the real 6,354-hexagon 10 km² layer with eight 24 Mpx quarterly
 rasters: ~6 s, ~1 GB peak RSS on 8 cores.
 
+The full Landsat archive — 169 quarterly rasters over the same layer — is ~11 min
+and ~2.5 GB peak RSS on 24 cores, streaming rather than compositing.
+
 Memory does **not** scale with raster size — both the composite and the zonal
-statistics stream in tiles. Peak usage is dominated by GDAL's block cache, so cap
-it if you are memory constrained:
+statistics stream in tiles. It *does* scale with the number of rasters when the
+composite is written, which is why `auto` streams past 32 of them; see
+[Regional tiles and the mean composite](#regional-tiles-and-the-mean-composite).
+Otherwise peak usage is dominated by GDAL's block cache, so cap it if you are
+memory constrained:
 
 ```bash
 GDAL_CACHEMAX=256 uv run kelp-hex run --sensor landsat
