@@ -114,10 +114,16 @@ def build_parser() -> argparse.ArgumentParser:
         "--ksa", type=Path, help="Kelp search area layer; overrides ksa_file."
     )
     grid_parser.add_argument(
+        "--hex-dir",
+        type=Path,
+        help="Write the layer to this directory instead of hex_dir, keeping the name.",
+    )
+    grid_parser.add_argument(
         "-o",
         "--output",
         type=Path,
-        help="Output file (default: <hex_dir>/BC_Hex_<area>km2_PotentialKelpArea.fgb).",
+        help="Output file, name and all (default: <hex-dir>/"
+        "BC_Hex_<area>km2_PotentialKelpArea.fgb).",
     )
     grid_parser.add_argument(
         "--overwrite", action="store_true", help="Replace the output file if it exists."
@@ -151,7 +157,14 @@ def _add_config_args(parser: argparse.ArgumentParser) -> None:
         default=DEFAULT_CONFIG,
         help=f"TOML file describing raster locations (default: {DEFAULT_CONFIG}).",
     )
-    parser.add_argument("--hex-file", type=Path, help="Override the hexagon layer.")
+    parser.add_argument(
+        "--hex-file",
+        type=Path,
+        help="Override the hexagon layer; relative to --hex-dir unless absolute.",
+    )
+    parser.add_argument(
+        "--hex-dir", type=Path, help="Override the directory the layers live in."
+    )
     parser.add_argument("--base-dir", type=Path, help="Override the sensor base dir.")
     parser.add_argument(
         "--quarterly-dir", type=Path, help="Override the quarterly raster dir."
@@ -179,6 +192,7 @@ def _config_from_args(args: argparse.Namespace):
         _config_path(args),
         overrides={
             "hex_file": args.hex_file,
+            "hex_dir": args.hex_dir,
             "base_dir": args.base_dir,
             "quarterly_dir": args.quarterly_dir,
             "annual_dir": args.annual_dir,
@@ -210,6 +224,13 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
     print(f"quarterly dir     {config.quarterly_dir}")
     print(f"annual dir        {config.annual_dir}")
     print(f"output dir        {config.output_dir}")
+    if config.hex_label:
+        print(f"output names      {config.output_stem}_*")
+    else:
+        print(
+            f"output names      {config.output_stem}_* plus the hexagon size, "
+            f"which is measured from the layer at run time"
+        )
     print(f"file pattern      {config.file_pattern or '(all GeoTIFFs)'}")
     print(f"forced nodata     {config.force_nodata}")
     print(f"composite scale   {config.composite_scale}")
@@ -299,10 +320,13 @@ def _cmd_make_grid(args: argparse.Namespace) -> int:
     paths = load_paths(_config_path(args))
     # Written into hex_dir, not beside the search area, so a new layer lands
     # where the sensors look for their hexagons and only hex_file has to change.
+    # --hex-dir moves the output alone: it reads as "write it here", so letting
+    # it also relocate the search area would only lose track of the input.
+    hex_dir = args.hex_dir or paths.hex_dir
     path, frame = make_grid(
         args.area,
         ksa_path=args.ksa or paths.ksa_path,
-        output_path=args.output or paths.hex_dir / output_name(args.area),
+        output_path=args.output or hex_dir / output_name(args.area),
         overwrite=args.overwrite,
     )
     print(f"Wrote {len(frame)} hexagons of {args.area:g} km2 to {path}")

@@ -10,7 +10,7 @@ and **PlanetScope**.
 
 | | Landsat | Sentinel-2 | Planet |
 |---|---|---|---|
-| Hexagons | `BC_Hex_10km2` | `BC_Hex_4km2` | `BC_Hex_1km2` |
+| Hexagons | `BC_Hex_10km2` | `BC_Hex_5km2` | `BC_Hex_1km2` |
 | File filter | all GeoTIFFs | `*frequency*` | `*detections*` |
 | Pixel values | percent cover (0-100) | fraction (0-1) | detection count (integer) |
 | Kelp presence | mean composite > 0 | mean composite > 0 | detected ≥ 3 times |
@@ -55,9 +55,25 @@ ksa_file = "ksa.fgb"      # the search area `make-grid` tessellates
 hex_file = "BC_Hex_10km2_PotentialKelpArea.fgb"
 ```
 
-Put `hex_file` in `[defaults]` instead to point every sensor at one layer. Both
-are also `--hex-file` on the command line for a one-off run. Absolute paths
-bypass `hex_dir`.
+Put `hex_file` in `[defaults]` instead to point every sensor at one layer.
+
+Both are overridable per-run on the command line, on `run` and `inspect`:
+
+```bash
+# a different layer, from the same data/
+uv run kelp-hex run --sensor landsat --hex-file BC_Hex_5km2_PotentialKelpArea.fgb
+
+# the same layer names, from somewhere else entirely
+uv run kelp-hex inspect --sensor landsat --hex-dir /mnt/scratch/grids
+
+# or just say exactly which file — absolute paths bypass hex_dir
+uv run kelp-hex run --sensor landsat --hex-file /mnt/scratch/grids/my_grid.fgb
+```
+
+`make-grid` takes `--hex-dir` too, writing the layer there under its canonical
+name; `-o` still sets the whole path. On `make-grid`, `--hex-dir` moves the
+output only — the search area keeps coming from `ksa_file`, since the flag reads
+as "write it here".
 
 Changing a sensor's hexagon size means revisiting its `min_max_kelp_count` in
 the same table — the eligibility floor counts pixels, so it tracks hexagon size.
@@ -82,7 +98,8 @@ show up immediately if the two sets do not cover the same years.
 Useful flags: `--overwrite` (rebuild composites instead of reusing them),
 `--annual-max-dir` (write derived Landsat annual maxima somewhere other than the
 source share, e.g. when it is read-only), `--reuse-max-kelp-count` (take
-`maxKelpCount` from the hexagon layer rather than recomputing it), `--workers`,
+`maxKelpCount` from the hexagon layer rather than recomputing it), `--hex-file`
+and `--hex-dir` (aggregate into a different hexagon layer), `--workers`,
 `--block`, `--chunk`.
 
 `extract-band` is available if you want the two-band merged Landsat rasters
@@ -142,13 +159,32 @@ the better part of a day.
 
 Written to `outputs/` (configurable):
 
+Every hexagon-derived output shares one stem, `<Sensor>_Kelp_<size>Hex` — so a
+Landsat run over the 10 km² grid writes:
+
 | File | Contents |
 |---|---|
-| `mean_<sensor>_int.tif` | Mean composite over all input rasters, percent cover, int16 (skipped for large grids — see below) |
-| `<sensor>_max_kelp_count.csv` | `maxKelpCount` for the hexagons that cleared the cutoff |
-| `<sensor>_yearly_pass_fail.csv` | 1 = year usable, 0 = screened out, one column per year |
-| `<sensor>_annual_kelp_filtered.csv` | `nKelp_Sum_<year>` = kelp area in m², blank where the year failed |
-| `<sensor>_Kelp_Hexagons_AnnualKelp.gpkg` | The above joined to the hexagon geometries |
+| `Landsat_Kelp_10km2Hex_max_kelp_count.csv` | `maxKelpCount` for the hexagons that cleared the cutoff |
+| `Landsat_Kelp_10km2Hex_yearly_pass_fail.csv` | 1 = year usable, 0 = screened out, one column per year |
+| `Landsat_Kelp_10km2Hex_annual_filtered.csv` | `nKelp_Sum_<year>` = kelp area in m², blank where the year failed |
+| `Landsat_Kelp_10km2Hex.gpkg` | The above joined to the hexagon geometries |
+| `mean_landsat_int.tif` | Mean composite over all input rasters, percent cover, int16 (skipped for large grids — see below) |
+
+The hexagon size is in the name because the same sensor aggregated into a
+different grid is a different result, not a newer one — without it, a 5 km² run
+would silently overwrite the 10 km² CSVs it should sit beside.
+
+The mean composite is the exception, and deliberately so: it is a reduction over
+the source rasters that never looks at the hexagons, so labelling it would
+rebuild an identical raster for every grid size. Runs at different hexagon sizes
+share one composite.
+
+The size is read off `hex_file` (`BC_Hex_10km2_...` → `10km2Hex`), which keeps
+the output names predictable before anything is opened — `kelp-hex inspect`
+prints them. A layer named some other way has its hexagons measured at run time
+instead, and a name that disagrees with what the layer actually holds logs a
+warning rather than quietly mislabelling the result. Set `hex_label` under
+`[sensors.<name>]` to name the outputs yourself.
 
 **Units.** `nKelp_Sum_<year>` is kelp area in square metres: summed pixel cover
 multiplied by the sensor's area-per-unit-cover factor. For Planet the "cover" is
@@ -242,8 +278,12 @@ which leaves the source data untouched and removes an entire intermediate folder
    | Sensor | Hexagon | Pixel | px/hexagon | `min_max_kelp_count` |
    |---|---|---|---|---|
    | Landsat | 10 km² | 30 m | 11,111 | 75 |
-   | Sentinel-2 | 4 km² | 10 m | 40,000 | 270 |
+   | Sentinel-2 | 5 km² | 10 m | 50,000 | 338 |
    | Planet | 1 km² | 3 m | 111,111 | 750 |
+
+   Each row tracks the `hex_file` that sensor is pointed at, so the floor has to
+   be recomputed whenever the grid changes — `test_config` derives it from the
+   configured layer and fails if the two drift apart.
 
    Holding the *absolute* area constant instead (75 × 900 m² = 67,500 m²) would
    demand 6.75% of a Planet hexagon — ten times Landsat's kelp density — and cull

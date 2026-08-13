@@ -72,6 +72,30 @@ def test_make_grid_flags_still_beat_the_config(project, tmp_path):
     assert not (project / "layers/BC_Hex_2km2_PotentialKelpArea.fgb").exists()
 
 
+def test_make_grid_hex_dir_moves_the_output_but_keeps_the_name(project):
+    assert main(["make-grid", "2", "--hex-dir", "scratch"]) == 0
+    assert (project / "scratch/BC_Hex_2km2_PotentialKelpArea.fgb").exists()
+    assert not (project / "layers/BC_Hex_2km2_PotentialKelpArea.fgb").exists()
+
+
+def test_make_grid_hex_dir_does_not_move_the_search_area(project):
+    """--hex-dir says where to write, so the input stays where the config put it."""
+    assert not (project / "scratch/search_area.fgb").exists()
+    assert main(["make-grid", "2", "--hex-dir", "scratch"]) == 0
+
+
+def test_hex_dir_redirects_the_layer_a_sensor_reads(project):
+    """--hex-dir is the directory --hex-file (and hex_file) resolve against."""
+    from kelp_hexagons.config import load_config
+
+    main(["make-grid", "2", "--hex-dir", "scratch"])
+    config = load_config(
+        "landsat", project / "sensors.toml", overrides={"hex_dir": "scratch"}
+    )
+    assert config.hex_path == project / "scratch/BC_Hex_2km2_PotentialKelpArea.fgb"
+    assert config.hex_path.exists()
+
+
 def test_a_named_config_that_is_missing_is_an_error(project):
     with pytest.raises(FileNotFoundError):
         main(["make-grid", "2", "--config", "absent.toml"])

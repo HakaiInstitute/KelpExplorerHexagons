@@ -14,6 +14,10 @@ from kelp_hexagons.config import ZONE_FIELD
 
 log = logging.getLogger(__name__)
 
+#: Projected CRS to measure hexagon areas in when a layer is stored in degrees.
+#: BC Albers, which every layer this pipeline ships with already uses.
+AREA_CRS = "EPSG:3005"
+
 #: Vector formats we can write, keyed by file suffix.
 _DRIVERS = {
     ".gpkg": "GPKG",
@@ -80,6 +84,20 @@ def read_hexagons(path: Path, id_field: str = ZONE_FIELD) -> gpd.GeoDataFrame:
         )
     log.info("Loaded %d hexagons from %s (%s)", len(frame), path.name, frame.crs)
     return frame
+
+
+def hex_area_km2(frame: gpd.GeoDataFrame) -> float:
+    """Typical hexagon area in km², measured from the geometries themselves.
+
+    The median, not the mean: a layer cut to the search area keeps whole
+    hexagons, but a hand-clipped one may carry slivers along its edge, and the
+    median ignores them.
+    """
+    geometry = frame.geometry
+    if geometry.crs is not None and geometry.crs.is_geographic:
+        # Areas in degrees are meaningless; measure in the project's own CRS.
+        geometry = geometry.to_crs(AREA_CRS)
+    return float(geometry.area.median()) / 1e6
 
 
 def to_zones(frame: gpd.GeoDataFrame, id_field: str = ZONE_FIELD) -> Zones:

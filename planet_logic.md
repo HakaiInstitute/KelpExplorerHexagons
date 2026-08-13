@@ -28,8 +28,8 @@ Results are written to two CSVs: one with the kelp areas per hexagon per year, o
 
 6. Join to hexagons
    Filters the hexagon layer down to only those with maxKelpCount ≥ 750 (i.e. hexagons with meaningful historical kelp
-   presence), joins the annual kelp area table to them, and saves the final output as Planet_Kelp_Hexagons_AnnualKelp in
-   the output geodatabase.
+   presence), joins the annual kelp area table to them, and saves the final output as Planet_Kelp_1km2Hex (the hexagon
+   size comes from the layer in use) in the output directory.
 
    The floor is 750 rather than the notebook's 75 because 75 was derived from Landsat: 75 of the 11,111 30m pixels in
    a 10km² hexagon is 0.675% of it, and the same fraction of the 111,111 3m pixels in Planet's 1km² hexagon is 750.
@@ -37,5 +37,5 @@ Results are written to two CSVs: one with the kelp areas per hexagon per year, o
    (67,500m²) would have made it ten times stricter.
 
 Thresholds live in `sensors.toml` — `min_detections` and `min_observations` both default to 3.
-`min_max_kelp_count` is set there per sensor (75 Landsat, 270 Sentinel-2, 750 Planet) and is required: it counts
+`min_max_kelp_count` is set there per sensor (75 Landsat, 338 Sentinel-2, 750 Planet) and is required: it counts
 pixels, so a value inherited from another sensor would be silently wrong rather than merely unset.

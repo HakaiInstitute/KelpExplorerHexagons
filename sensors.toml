@@ -17,8 +17,11 @@
 #
 #     sensor   hexagon   pixel   px/hexagon   0.675%
 #     landsat   10 km2    30 m       11,111       75
-#     s2         4 km2    10 m       40,000      270
+#     s2         5 km2    10 m       50,000      338
 #     planet     1 km2     3 m      111,111      750
+#
+# Each row tracks the hex_file that sensor is pointed at, so recompute the floor
+# whenever you change one: it is 0.675% of (hexagon area / pixel area).
 #
 # Holding the absolute area constant instead (75 x 900 m2 = 67,500 m2) would
 # demand 6.75% of a Planet hexagon - ten times Landsat's kelp density - and
@@ -51,11 +54,13 @@ min_max_kelp_count = 75
 [sensors.s2]
 base_dir = "/mnt/geospatial/Internal/OngoingProjects/SKeMa/quarterly_kelp_maps"
 hex_file = "BC_Hex_5km2_PotentialKelpArea.fgb"
+quarterly_dir = "/mnt/geospatial/Internal/OngoingProjects/SKeMa/quarterly_kelp_maps/v5"
 # quarterly_dir defaults to <base_dir>/v1
 # S2 has no annual-raster convention, so annual_dir must be set explicitly.
 # The notebook left this as a placeholder - point it at the real location.
 annual_dir = "/mnt/geospatial/Internal/OngoingProjects/SKeMa/annual_kelp_maps"
-min_max_kelp_count = 270
+# 0.675% of the 50,000 10 m pixels in a 5 km2 hexagon (337.5, rounded up).
+min_max_kelp_count = 338
 
 
 [sensors.planet]

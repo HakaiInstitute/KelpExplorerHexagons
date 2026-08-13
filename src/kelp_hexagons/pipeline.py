@@ -5,7 +5,7 @@ Pipeline
 1. Build a mean composite over every quarterly raster (union extent).
 2. ``maxKelpCount`` per hexagon = pixels where the composite is above zero.
 3. Keep hexagons with ``maxKelpCount >= min_max_kelp_count``, set per sensor in
-   ``sensors.toml`` (75 Landsat, 270 S2, 750 Planet - the same 0.675% of the
+   ``sensors.toml`` (75 Landsat, 338 S2, 750 Planet - the same 0.675% of the
    hexagon, since the floor counts pixels and so tracks pixel and hexagon size).
 4. Screen each hexagon-year on observation coverage (see :mod:`passfail`).
 5. Sum the annual rasters per hexagon, scale to square metres, null out failures.
@@ -22,7 +22,7 @@ of area), and coverage comes from companion observation-count rasters.
 
 import logging
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 import geopandas as gpd
@@ -33,11 +33,13 @@ from kelp_hexagons import composite, rasters, zonal
 from kelp_hexagons.config import (
     ZONE_FIELD,
     SensorConfig,
+    hex_label,
 )
 from kelp_hexagons.grid import Grid
 from kelp_hexagons.hexagons import (
     Zones,
     attach,
+    hex_area_km2,
     read_hexagons,
     to_zones,
     write_hexagons,
@@ -102,6 +104,35 @@ class RunResult:
     annual: pl.DataFrame
     hexagons: gpd.GeoDataFrame
     outputs: list[Path] = field(default_factory=list)
+    #: The config as the run actually used it. Worth reading back rather than
+    #: reusing your own: a layer whose name carries no hexagon size gets one
+    #: measured from its geometry here, and that decides the output names.
+    config: SensorConfig | None = None
+
+
+def _label_outputs(config: SensorConfig, hexagons: gpd.GeoDataFrame) -> SensorConfig:
+    """Settle the hexagon size the output names carry, against the real layer.
+
+    The name of the layer is what the outputs are named after, so that they can
+    be predicted without opening it. Measuring the geometry here covers layers
+    named some other way, and turns a name that disagrees with its contents into
+    a warning rather than a mislabelled result.
+    """
+    measured = hex_label(hex_area_km2(hexagons))
+    if config.hex_label is None:
+        log.info("Naming outputs %s, from the size of the hexagons", measured)
+        return replace(config, hex_label=measured)
+
+    if config.hex_label != measured:
+        log.warning(
+            "%s holds %s hexagons, but its name says %s and that is what the "
+            "outputs are called. Set hex_label under [sensors.%s] to override.",
+            config.hex_path.name,
+            measured,
+            config.hex_label,
+            config.name,
+        )
+    return config
 
 
 def run(config: SensorConfig, options: RunOptions | None = None) -> RunResult:
@@ -114,6 +145,7 @@ def run(config: SensorConfig, options: RunOptions | None = None) -> RunResult:
     log.info("=== %s ===", config.name)
 
     hexagons = read_hexagons(config.hex_path)
+    config = _label_outputs(config, hexagons)
     zones = to_zones(hexagons)
 
     quarterly = rasters.list_rasters(config.quarterly_dir, config.file_pattern)
@@ -178,6 +210,7 @@ def run(config: SensorConfig, options: RunOptions | None = None) -> RunResult:
         annual=annual,
         hexagons=hexagons,
         outputs=outputs,
+        config=config,
     )
 
 
@@ -640,9 +673,8 @@ def _write_outputs(
 
     annual_wide.write_csv(config.annual_csv)
     pass_fail_wide.write_csv(config.pass_fail_csv)
-    max_kelp_csv = config.output_dir / f"{config.name}_max_kelp_count.csv"
-    eligible.write_csv(max_kelp_csv)
-    outputs = [config.annual_csv, config.pass_fail_csv, max_kelp_csv]
+    eligible.write_csv(config.max_kelp_csv)
+    outputs = [config.annual_csv, config.pass_fail_csv, config.max_kelp_csv]
 
     keep = eligible[ZONE_FIELD].to_list()
     selected = hexagons[hexagons[ZONE_FIELD].astype(str).isin(keep)].copy()

@@ -5,6 +5,7 @@ raster locations live in a TOML file (see ``sensors.toml``) so the code does not
 have to be edited to point at new data.
 """
 
+import re
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -96,7 +97,7 @@ SENSOR_DEFAULTS: dict[str, SensorDefaults] = {
         preferred_band="classification",
     ),
     "s2": SensorDefaults(
-        hex_file="BC_Hex_4km2_PotentialKelpArea.json",
+        hex_file="BC_Hex_5km2_PotentialKelpArea.fgb",
         file_pattern="*frequency*",
         force_nodata=None,
         px_scaling_factor=100,  # 10 m pixel = 100 m^2; fraction * 100
@@ -152,22 +153,46 @@ class SensorConfig:
     observations_pattern: str | None = None
     min_detections: int = MIN_DETECTIONS
     min_observations: int = MIN_OBSERVATIONS
+    #: Hexagon size the output names carry, e.g. ``10km2Hex``. Read off
+    #: ``hex_file`` where it follows the naming convention; ``None`` means the
+    #: pipeline measures it from the layer instead. See :func:`hex_label`.
+    hex_label: str | None = None
     extras: dict[str, Any] = field(default_factory=dict)
 
     @property
+    def output_stem(self) -> str:
+        """Shared stem of every hexagon-derived output, e.g. ``Landsat_Kelp_10km2Hex``.
+
+        The hexagon size is part of it because the same sensor aggregated into a
+        different grid is a different result, not a newer one - without it, a
+        5 km2 run silently overwrites the 10 km2 CSVs it should sit beside.
+        """
+        parts = [self.name.capitalize(), "Kelp"]
+        if self.hex_label:
+            parts.append(self.hex_label)
+        return "_".join(parts)
+
+    @property
     def mean_raster_path(self) -> Path:
+        #: Deliberately unlabelled: the composite is a reduction over the source
+        #: rasters and does not depend on the hexagons at all, so labelling it
+        #: would rebuild an identical raster for every grid size.
         return self.output_dir / f"mean_{self.name}_int.tif"
 
     @property
+    def max_kelp_csv(self) -> Path:
+        return self.output_dir / f"{self.output_stem}_max_kelp_count.csv"
+
+    @property
     def pass_fail_csv(self) -> Path:
-        return self.output_dir / f"{self.name}_yearly_pass_fail.csv"
+        return self.output_dir / f"{self.output_stem}_yearly_pass_fail.csv"
 
     @property
     def annual_csv(self) -> Path:
-        return self.output_dir / f"{self.name}_annual_kelp_filtered.csv"
+        return self.output_dir / f"{self.output_stem}_annual_filtered.csv"
 
     def output_vector_path(self, suffix: str) -> Path:
-        return self.output_dir / f"{self.name}_Kelp_Hexagons_AnnualKelp{suffix}"
+        return self.output_dir / f"{self.output_stem}{suffix}"
 
     def check_inputs(self) -> None:
         """Fail early, with an actionable message, on missing input locations."""
@@ -189,6 +214,28 @@ class SensorConfig:
                     f"Set it in your config TOML under [sensors.{self.name}] or pass "
                     f"--{label.replace('_', '-')}."
                 )
+
+
+#: Hexagon size in a layer name: the ``10km2`` of
+#: ``BC_Hex_10km2_PotentialKelpArea.fgb``, which is what ``make-grid`` writes.
+_HEX_SIZE = re.compile(r"(\d+(?:\.\d+)?)\s*km2", re.IGNORECASE)
+
+
+def hex_label(area_km2: float) -> str:
+    """Output-name fragment for a hexagon size, e.g. ``10km2Hex``."""
+    return f"{round(area_km2, 3):g}km2Hex"
+
+
+def hex_label_from_name(hex_path: Path | str) -> str | None:
+    """Read the hexagon size off a layer's file name, if it carries one.
+
+    Preferred over measuring the geometry because it costs no I/O, which keeps
+    the output paths knowable before the layer is opened - ``inspect`` can print
+    them, and a run's outputs do not depend on what it finds inside the file.
+    Layers named some other way fall back to measurement in the pipeline.
+    """
+    match = _HEX_SIZE.search(Path(hex_path).stem)
+    return hex_label(float(match.group(1))) if match else None
 
 
 def _resolve(base: Path, value: str | Path) -> Path:
@@ -364,5 +411,6 @@ def load_config(
         min_detections=int(pick("min_detections", MIN_DETECTIONS)),
         min_observations=int(pick("min_observations", MIN_OBSERVATIONS)),
         min_max_kelp_count=int(min_max_kelp_count),
+        hex_label=pick("hex_label", hex_label_from_name(hex_path)),
         extras={k: v for k, v in settings.items() if k.startswith("x_")},
     )

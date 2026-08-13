@@ -1,5 +1,6 @@
 """Sensor configuration: defaults, TOML resolution and override precedence."""
 
+import re
 from pathlib import Path
 
 import pytest
@@ -57,7 +58,7 @@ def test_s2_uses_its_own_subdir_and_explicit_annual_dir(config_file, tmp_path):
     config = load_config("s2", config_file)
     assert config.quarterly_dir == tmp_path / "rasters/s2/v1"
     assert config.annual_dir == tmp_path / "rasters/s2_annual"
-    assert config.hex_path.name == "BC_Hex_4km2_PotentialKelpArea.json"
+    assert config.hex_path.name == "BC_Hex_5km2_PotentialKelpArea.fgb"
     assert config.file_pattern == "*frequency*"
     assert config.px_scaling_factor == 100
     assert config.composite_scale == 100.0
@@ -88,17 +89,39 @@ def test_planet_thresholds_can_be_overridden(config_file):
     assert config.min_observations == 3
 
 
+#: Pixel size in metres per sensor, which with the hexagon size fixes the floor.
+PIXEL_METRES = {"landsat": 30.0, "s2": 10.0, "planet": 3.0}
+
+#: The fraction of a hexagon that has to be "ever kelp" for it to be eligible.
+GOOD_FRACTION = 0.00675
+
+
 def test_shipped_config_scales_the_floor_with_pixel_and_hexagon_size():
     """Every sensor in sensors.toml keeps hexagons holding the same 0.675%.
 
-    75 px of 11,111 (Landsat 10 km2 / 30 m) = 0.675%; the same fraction of
-    40,000 px (S2 4 km2 / 10 m) is 270 and of 111,111 px (Planet 1 km2 / 3 m)
-    is 750. Reading the shipped file rather than a fixture keeps the numbers
-    honest: they live in the TOML, so that is what has to be right.
+    75 px of 11,111 (Landsat 10 km2 / 30 m) is 0.675%; the same fraction of
+    50,000 px (S2 5 km2 / 10 m) is 338 and of 111,111 px (Planet 1 km2 / 3 m)
+    is 750. Derived from each sensor's *own* hex_file rather than hardcoded, so
+    that repointing a sensor at another grid without revisiting its floor fails
+    here instead of silently loosening the filter - which is exactly what
+    happened when s2 moved from the 4 km2 layer to the 5 km2 one.
     """
-    expected = {"landsat": 75, "s2": 270, "planet": 750}
-    for sensor, threshold in expected.items():
-        assert load_config(sensor, SHIPPED_CONFIG).min_max_kelp_count == threshold
+    for sensor, pixel_m in PIXEL_METRES.items():
+        config = load_config(sensor, SHIPPED_CONFIG)
+        hexagon_m2 = _hexagon_area_km2(config.hex_path) * 1e6
+        expected = round(hexagon_m2 / pixel_m**2 * GOOD_FRACTION)
+        assert config.min_max_kelp_count == expected, (
+            f"{sensor}: {config.hex_path.name} holds "
+            f"{hexagon_m2 / pixel_m**2:.0f} pixels, so the 0.675% floor is "
+            f"{expected}, not {config.min_max_kelp_count}"
+        )
+
+
+def _hexagon_area_km2(hex_path: Path) -> float:
+    """The hexagon size the shipped layer is named for, e.g. 5.0 for a 5 km2 grid."""
+    match = re.search(r"(\d+(?:\.\d+)?)km2", hex_path.name)
+    assert match, f"{hex_path.name} does not say what size its hexagons are"
+    return float(match.group(1))
 
 
 def test_hex_file_is_configurable_per_sensor(tmp_path):
@@ -144,6 +167,19 @@ def test_an_absolute_hex_file_ignores_hex_dir(config_file):
 def test_hex_file_overrides_beat_the_toml(config_file, tmp_path):
     config = load_config("s2", config_file, overrides={"hex_file": "cli.fgb"})
     assert config.hex_path == tmp_path / "layers/cli.fgb"
+
+
+def test_hex_dir_overrides_beat_the_toml(config_file, tmp_path):
+    """Moving the directory keeps whichever layer name the sensor already had."""
+    config = load_config("s2", config_file, overrides={"hex_dir": "/mnt/grids"})
+    assert str(config.hex_path) == "/mnt/grids/BC_Hex_5km2_PotentialKelpArea.fgb"
+
+
+def test_hex_dir_and_hex_file_can_be_overridden_together(config_file):
+    config = load_config(
+        "s2", config_file, overrides={"hex_dir": "/mnt/grids", "hex_file": "cli.fgb"}
+    )
+    assert str(config.hex_path) == "/mnt/grids/cli.fgb"
 
 
 def test_shipped_config_names_hexagon_layers_that_exist():
@@ -239,11 +275,41 @@ def test_missing_config_file_is_reported(tmp_path):
         load_config("landsat", tmp_path / "absent.toml")
 
 
-def test_output_paths_are_named_per_sensor(config_file):
+def test_output_paths_are_named_per_sensor_and_hexagon_size(config_file):
     config = load_config("planet", config_file)
-    assert config.mean_raster_path.name == "mean_planet_int.tif"
-    assert config.annual_csv.name == "planet_annual_kelp_filtered.csv"
-    assert (
-        config.output_vector_path(".gpkg").name
-        == "planet_Kelp_Hexagons_AnnualKelp.gpkg"
+    assert config.output_stem == "Planet_Kelp_1km2Hex"
+    assert config.output_vector_path(".gpkg").name == "Planet_Kelp_1km2Hex.gpkg"
+    assert config.annual_csv.name == "Planet_Kelp_1km2Hex_annual_filtered.csv"
+    assert config.pass_fail_csv.name == "Planet_Kelp_1km2Hex_yearly_pass_fail.csv"
+    assert config.max_kelp_csv.name == "Planet_Kelp_1km2Hex_max_kelp_count.csv"
+
+
+def test_the_mean_composite_is_not_named_for_the_hexagons(config_file):
+    """It is a reduction over the rasters; labelling it would rebuild it per grid."""
+    assert load_config("planet", config_file).mean_raster_path.name == (
+        "mean_planet_int.tif"
     )
+
+
+def test_the_hexagon_size_is_read_off_the_layer_name(config_file):
+    for sensor, expected in [("landsat", "10km2Hex"), ("planet", "1km2Hex")]:
+        assert load_config(sensor, config_file).hex_label == expected
+
+
+def test_a_fractional_hexagon_size_survives_the_label(config_file):
+    config = load_config(
+        "landsat", config_file, overrides={"hex_file": "BC_Hex_0.5km2_Area.fgb"}
+    )
+    assert config.output_stem == "Landsat_Kelp_0.5km2Hex"
+
+
+def test_a_layer_named_some_other_way_has_no_label_yet(config_file):
+    """The pipeline measures it from the geometry instead; see test_pipeline."""
+    config = load_config("s2", config_file, overrides={"hex_file": "my_grid.fgb"})
+    assert config.hex_label is None
+    assert config.output_stem == "S2_Kelp"
+
+
+def test_the_hexagon_label_can_be_set_outright(config_file):
+    config = load_config("s2", config_file, overrides={"hex_label": "custom"})
+    assert config.output_vector_path(".gpkg").name == "S2_Kelp_custom.gpkg"

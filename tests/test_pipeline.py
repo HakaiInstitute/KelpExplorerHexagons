@@ -1,5 +1,6 @@
 """End-to-end runs against synthetic rasters, for every supported sensor."""
 
+import logging
 from pathlib import Path
 
 import geopandas as gpd
@@ -115,7 +116,11 @@ def test_landsat_outputs_on_disk(hex_path, tmp_path, landsat_dirs):
         quarterly_dir=str(quarterly),
         annual_dir=str(annual),
     )
-    run(config, RunOptions(block=8, chunk=8, output_formats=(".gpkg", ".geojson")))
+    # The fixture layer's name carries no hexagon size, so the run measures one
+    # and names the outputs after it; read the paths back off the result.
+    config = run(
+        config, RunOptions(block=8, chunk=8, output_formats=(".gpkg", ".geojson"))
+    ).config
 
     annual_csv = pl.read_csv(config.annual_csv)
     assert annual_csv.columns == ["GRID_ID", "nKelp_Sum_2015", "nKelp_Sum_2016"]
@@ -132,6 +137,87 @@ def test_landsat_outputs_on_disk(hex_path, tmp_path, landsat_dirs):
     assert "maxKelpCount" in layer.columns
     assert "nKelp_Sum_2015" in layer.columns
     assert config.output_vector_path(".geojson").exists()
+
+
+def test_outputs_are_named_for_the_measured_hexagon_size(
+    hex_path, tmp_path, landsat_dirs
+):
+    """A layer whose name carries no size gets one measured off its geometry.
+
+    The fixture zones are 300 m squares, so 0.09 km2 each.
+    """
+    quarterly, annual = landsat_dirs
+    config = build_config(
+        "landsat",
+        hex_path,
+        tmp_path,
+        quarterly_dir=str(quarterly),
+        annual_dir=str(annual),
+    )
+    assert config.hex_label is None
+
+    result = run(config, OPTIONS)
+    assert result.config.output_stem == "Landsat_Kelp_0.09km2Hex"
+    assert {path.name for path in result.outputs} == {
+        "Landsat_Kelp_0.09km2Hex.gpkg",
+        "Landsat_Kelp_0.09km2Hex_annual_filtered.csv",
+        "Landsat_Kelp_0.09km2Hex_max_kelp_count.csv",
+        "Landsat_Kelp_0.09km2Hex_yearly_pass_fail.csv",
+    }
+    assert all(path.exists() for path in result.outputs)
+
+
+def test_the_layer_name_wins_over_the_measured_size(
+    hex_path, tmp_path, landsat_dirs, caplog
+):
+    """Names stay predictable, so a name that disagrees only warns."""
+    named = hex_path.parent / "BC_Hex_7km2_PotentialKelpArea.json"
+    hex_path.rename(named)
+    quarterly, annual = landsat_dirs
+    config = build_config(
+        "landsat",
+        named,
+        tmp_path,
+        quarterly_dir=str(quarterly),
+        annual_dir=str(annual),
+    )
+
+    with caplog.at_level(logging.WARNING):
+        result = run(config, OPTIONS)
+
+    assert result.config.output_stem == "Landsat_Kelp_7km2Hex"
+    assert "holds 0.09km2Hex hexagons" in caplog.text
+
+
+def test_two_hexagon_sizes_do_not_overwrite_each_other(
+    hex_path, tmp_path, landsat_dirs
+):
+    """The whole point of the size in the name: results sit side by side."""
+    quarterly, annual = landsat_dirs
+    first = run(
+        build_config(
+            "landsat",
+            hex_path,
+            tmp_path,
+            quarterly_dir=str(quarterly),
+            annual_dir=str(annual),
+            hex_label="10km2Hex",
+        ),
+        OPTIONS,
+    )
+    second = run(
+        build_config(
+            "landsat",
+            hex_path,
+            tmp_path,
+            quarterly_dir=str(quarterly),
+            annual_dir=str(annual),
+            hex_label="5km2Hex",
+        ),
+        OPTIONS,
+    )
+    assert not set(first.outputs) & set(second.outputs)
+    assert all(path.exists() for path in first.outputs + second.outputs)
 
 
 def test_landsat_reuses_intermediates(hex_path, tmp_path, landsat_dirs):
