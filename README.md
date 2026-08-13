@@ -2,8 +2,8 @@
 
 Aggregates per-pixel kelp rasters into the Kelp Explorer hexagon grids. This is an
 open-source replacement for `arc_example.ipynb`: no ArcGIS, no `arcpy`, no file
-geodatabases. It reads the hexagon layers from `data/*.json` (EPSG:3005 GeoJSON)
-and writes CSVs plus a joined hexagon layer.
+geodatabases. It reads a hexagon layer per sensor — from `data/` unless
+`sensors.toml` says otherwise — and writes CSVs plus a joined hexagon layer.
 
 Supports all three sensors from the original notebook: **Landsat**, **Sentinel-2**
 and **PlanetScope**.
@@ -29,7 +29,8 @@ uv sync
 
 Raster locations live in `sensors.toml`, which assumes the geospatial share is
 mounted at `/mnt/geospatial` — the same root the DVC remote uses, and the Linux
-equivalent of the old `H:` drive. The hexagon layers already resolve to `data/`.
+equivalent of the old `H:` drive. The hexagon layers resolve to `data/` unless
+you move them — see [Hexagon layers](#hexagon-layers) below.
 
 ```toml
 [sensors.landsat]
@@ -39,6 +40,29 @@ base_dir = "/mnt/geospatial/Internal/OngoingProjects/Kelp_Explorer/MVP/Landsat_C
 Sub-directories follow the notebook's conventions (`LSMerged_Quarterly`,
 `Annual_Max`, `v1`), so `base_dir` is usually all you need. Anything can be
 overridden per-run on the command line.
+
+### Hexagon layers
+
+Which hexagon layer a sensor aggregates into is `hex_file`, resolved against
+`hex_dir`. It is set per sensor, because the grid has to suit the pixel size:
+
+```toml
+[defaults]
+hex_dir = "data"          # where the layers live
+ksa_file = "ksa.fgb"      # the search area `make-grid` tessellates
+
+[sensors.landsat]
+hex_file = "BC_Hex_10km2_PotentialKelpArea.fgb"
+```
+
+Put `hex_file` in `[defaults]` instead to point every sensor at one layer. Both
+are also `--hex-file` on the command line for a one-off run. Absolute paths
+bypass `hex_dir`.
+
+Changing a sensor's hexagon size means revisiting its `min_max_kelp_count` in
+the same table — the eligibility floor counts pixels, so it tracks hexagon size.
+`kelp-hex inspect --sensor <name>` prints the layer that resolved, so it is
+worth a look after editing.
 
 ## Use
 
@@ -77,19 +101,30 @@ uv run kelp-hex make-grid 0.5      # -> data/BC_Hex_0.5km2_PotentialKelpArea.fgb
 uv run kelp-hex make-grid 2.5 -o /tmp/scratch.fgb --overwrite
 ```
 
-It tessellates the extent of the kelp search area (`data/ksa.fgb`, override with
+It tessellates the extent of the kelp search area (`ksa_file`, override with
 `--ksa`) with flat-top regular hexagons, drops every hexagon that does not touch
-the search area, and writes the survivors as FlatGeobuf next to the search area,
-named like the existing layers. Output geometry is checked and repaired, so the
-layer is a valid input to `run` as it stands. The layer carries the same fields
-as `BC_Hex_1km2_PotentialKelpArea.fgb`, including the `GRID_ID` (`<row>_<col>`)
-the pipeline keys zones on.
+the search area, and writes the survivors as FlatGeobuf into `hex_dir`, named
+like the existing layers. Output geometry is checked and repaired, so the layer
+is a valid input to `run` as it stands. The layer carries the same fields as
+`BC_Hex_1km2_PotentialKelpArea.fgb`, including the `GRID_ID` (`<row>_<col>`) the
+pipeline keys zones on.
 
-The grids are anchored to the search area's own extent, so a new layer will not
-line up hexagon-for-hexagon with the supplied ones even at a matching size. To
-use one, point the sensor at it: `--hex-file BC_Hex_2km2_PotentialKelpArea.fgb`,
-and revisit that sensor's `min_max_kelp_count` in `sensors.toml` — the floor
-counts pixels, so it has to track the new hexagon size.
+Because it writes into the same `hex_dir` the sensors read from, adopting a new
+grid is one line in `sensors.toml`:
+
+```bash
+uv run kelp-hex make-grid 2       # -> data/BC_Hex_2km2_PotentialKelpArea.fgb
+```
+```toml
+[sensors.landsat]
+hex_file = "BC_Hex_2km2_PotentialKelpArea.fgb"
+min_max_kelp_count = 15           # 0.675% of 2 km2 at 30 m, not 10 km2's 75
+```
+
+Revisit `min_max_kelp_count` whenever you do this — the floor counts pixels, so
+it has to track the new hexagon size. The grids are anchored to the search
+area's own extent, so a new layer will not line up hexagon-for-hexagon with the
+supplied ones even at a matching size.
 
 Building the full BC grid at 1 km² takes about 8 seconds: 605,642 candidate
 hexagons tessellate the extent, and 37,463 of them survive the filter.

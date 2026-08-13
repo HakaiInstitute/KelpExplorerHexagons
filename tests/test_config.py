@@ -4,12 +4,13 @@ from pathlib import Path
 
 import pytest
 
-from kelp_hexagons.config import load_config, sensor_names
+from kelp_hexagons.config import load_config, load_paths, sensor_names
 
 TOML = """
 [defaults]
 hex_dir = "layers"
 output_dir = "results"
+ksa_file = "search_area.fgb"
 
 [sensors.landsat]
 base_dir = "rasters/landsat"
@@ -98,6 +99,94 @@ def test_shipped_config_scales_the_floor_with_pixel_and_hexagon_size():
     expected = {"landsat": 75, "s2": 270, "planet": 750}
     for sensor, threshold in expected.items():
         assert load_config(sensor, SHIPPED_CONFIG).min_max_kelp_count == threshold
+
+
+def test_hex_file_is_configurable_per_sensor(tmp_path):
+    """The layer a sensor aggregates into comes from its own table."""
+    path = tmp_path / "sensors.toml"
+    path.write_text(
+        '[defaults]\nhex_dir = "layers"\n\n'
+        "[sensors.landsat]\n"
+        'base_dir = "rasters/landsat"\n'
+        'hex_file = "BC_Hex_2km2_PotentialKelpArea.fgb"\n'
+        "min_max_kelp_count = 15\n"
+    )
+    config = load_config("landsat", path)
+    assert config.hex_path == tmp_path / "layers/BC_Hex_2km2_PotentialKelpArea.fgb"
+
+
+def test_a_shared_hex_file_applies_to_every_sensor(config_file, tmp_path):
+    """``hex_file`` in [defaults] points the whole pipeline at one layer."""
+    config_file.write_text(
+        TOML.replace("[defaults]", '[defaults]\nhex_file = "one_grid.fgb"')
+    )
+    for sensor in sensor_names():
+        assert load_config(sensor, config_file).hex_path.name == "one_grid.fgb"
+
+
+def test_a_sensor_hex_file_beats_the_shared_one(config_file):
+    config_file.write_text(
+        TOML.replace("[defaults]", '[defaults]\nhex_file = "shared.fgb"').replace(
+            "[sensors.s2]", '[sensors.s2]\nhex_file = "s2_only.fgb"'
+        )
+    )
+    assert load_config("s2", config_file).hex_path.name == "s2_only.fgb"
+    assert load_config("landsat", config_file).hex_path.name == "shared.fgb"
+
+
+def test_an_absolute_hex_file_ignores_hex_dir(config_file):
+    config = load_config(
+        "landsat", config_file, overrides={"hex_file": "/elsewhere/grid.fgb"}
+    )
+    assert str(config.hex_path) == "/elsewhere/grid.fgb"
+
+
+def test_hex_file_overrides_beat_the_toml(config_file, tmp_path):
+    config = load_config("s2", config_file, overrides={"hex_file": "cli.fgb"})
+    assert config.hex_path == tmp_path / "layers/cli.fgb"
+
+
+def test_shipped_config_names_hexagon_layers_that_exist():
+    """Every sensor in sensors.toml points at a layer that is actually in data/.
+
+    The hexagon file is settable per sensor, which makes a typo a run that dies
+    on its first read; checking the shipped file keeps the defaults honest.
+    """
+    for sensor in sensor_names():
+        hex_path = load_config(sensor, SHIPPED_CONFIG).hex_path
+        assert hex_path.exists(), f"{sensor} points at a missing layer: {hex_path}"
+
+
+def test_shipped_config_names_a_search_area_that_exists():
+    assert load_paths(SHIPPED_CONFIG).ksa_path.exists()
+
+
+def test_shared_paths_come_from_the_defaults_table(config_file, tmp_path):
+    paths = load_paths(config_file)
+    assert paths.hex_dir == tmp_path / "layers"
+    assert paths.output_dir == tmp_path / "results"
+    assert paths.ksa_path == tmp_path / "layers/search_area.fgb"
+    assert paths.hex_path("grid.fgb") == tmp_path / "layers/grid.fgb"
+
+
+def test_shared_paths_fall_back_to_the_builtin_layout(tmp_path, monkeypatch):
+    """No config file means the layout the repo ships with, under the cwd."""
+    monkeypatch.chdir(tmp_path)
+    paths = load_paths(None)
+    assert paths.hex_dir == tmp_path / "data"
+    assert paths.output_dir == tmp_path / "outputs"
+    assert paths.ksa_path == tmp_path / "data/ksa.fgb"
+
+
+def test_shared_paths_can_be_read_for_one_sensor(config_file, tmp_path):
+    """A sensor's table overrides the shared values here as it does elsewhere."""
+    config_file.write_text(
+        TOML.replace("[sensors.planet]", '[sensors.planet]\nhex_dir = "planet_layers"')
+    )
+    assert load_paths(config_file).hex_dir == tmp_path / "layers"
+    assert (
+        load_paths(config_file, sensor="planet").hex_dir == tmp_path / "planet_layers"
+    )
 
 
 def test_eligibility_floor_can_be_overridden(config_file):

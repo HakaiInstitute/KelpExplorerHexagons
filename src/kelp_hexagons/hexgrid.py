@@ -2,7 +2,8 @@
 
 Produces layers in the shape of the ones already in ``data/``: flat-top regular
 hexagons on a staggered grid in EPSG:3005, keyed by ``GRID_ID``, covering only
-the parts of BC the kelp search area (``data/ksa.fgb``) reaches.
+the parts of BC the kelp search area (``ksa_file``, ``data/ksa.fgb`` by default)
+reaches.
 """
 
 import logging
@@ -16,13 +17,15 @@ import numpy as np
 import shapely
 from shapely import STRtree
 
-from kelp_hexagons.config import ZONE_FIELD
+from kelp_hexagons.config import DEFAULT_HEX_DIR, DEFAULT_KSA_FILE, ZONE_FIELD
 from kelp_hexagons.hexagons import write_hexagons
 
 log = logging.getLogger(__name__)
 
-#: Default kelp search area, whose extent the grid is built over.
-DEFAULT_KSA = Path("data/ksa.fgb")
+#: Default kelp search area, whose extent the grid is built over. The CLI
+#: resolves it from the config TOML instead; this is the fallback for callers
+#: using the library directly.
+DEFAULT_KSA = Path(DEFAULT_HEX_DIR) / DEFAULT_KSA_FILE
 
 #: Hexagons built per batch before they are tested against the search area.
 #: Bounds peak memory: BC's bounding box at a fraction of a km2 per hexagon runs

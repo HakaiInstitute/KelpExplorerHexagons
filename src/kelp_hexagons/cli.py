@@ -9,9 +9,9 @@ import rasterio
 from rasterio.errors import RasterioIOError
 
 from kelp_hexagons import rasters
-from kelp_hexagons.config import load_config, sensor_names
+from kelp_hexagons.config import load_config, load_paths, sensor_names
 from kelp_hexagons.grid import Grid
-from kelp_hexagons.hexgrid import DEFAULT_KSA, make_grid
+from kelp_hexagons.hexgrid import make_grid, output_name
 from kelp_hexagons.pipeline import (
     MAX_COMPOSITE_PIXELS,
     MAX_COMPOSITE_RASTERS,
@@ -98,23 +98,26 @@ def build_parser() -> argparse.ArgumentParser:
         description=(
             "Tessellate the kelp search area's extent with regular hexagons of "
             "the given size, drop the ones that miss the search area, and write "
-            "the result as a FlatGeobuf beside it."
+            "the result to the configured hexagon directory as a FlatGeobuf."
         ),
     )
     grid_parser.add_argument(
         "area", type=float, help="Area of each hexagon, in square kilometres."
     )
     grid_parser.add_argument(
-        "--ksa",
+        "--config",
         type=Path,
-        default=DEFAULT_KSA,
-        help=f"Kelp search area layer (default: {DEFAULT_KSA}).",
+        default=DEFAULT_CONFIG,
+        help=f"TOML file supplying hex_dir and ksa_file (default: {DEFAULT_CONFIG}).",
+    )
+    grid_parser.add_argument(
+        "--ksa", type=Path, help="Kelp search area layer; overrides ksa_file."
     )
     grid_parser.add_argument(
         "-o",
         "--output",
         type=Path,
-        help="Output file (default: <ksa dir>/BC_Hex_<area>km2_PotentialKelpArea.fgb).",
+        help="Output file (default: <hex_dir>/BC_Hex_<area>km2_PotentialKelpArea.fgb).",
     )
     grid_parser.add_argument(
         "--overwrite", action="store_true", help="Replace the output file if it exists."
@@ -158,13 +161,22 @@ def _add_config_args(parser: argparse.ArgumentParser) -> None:
     )
 
 
-def _config_from_args(args: argparse.Namespace):
+def _config_path(args: argparse.Namespace) -> Path | None:
+    """The config TOML to read, or ``None`` to fall back to the built-in defaults.
+
+    A missing file is an error when it was asked for by name, but not when it is
+    merely the default that happens not to be there.
+    """
     config_path = args.config if args.config and Path(args.config).exists() else None
     if args.config and config_path is None and args.config != DEFAULT_CONFIG:
         raise FileNotFoundError(f"Config file not found: {args.config}")
+    return config_path
+
+
+def _config_from_args(args: argparse.Namespace):
     return load_config(
         args.sensor,
-        config_path,
+        _config_path(args),
         overrides={
             "hex_file": args.hex_file,
             "base_dir": args.base_dir,
@@ -284,10 +296,13 @@ def _report_union_grid(config) -> None:
 
 
 def _cmd_make_grid(args: argparse.Namespace) -> int:
+    paths = load_paths(_config_path(args))
+    # Written into hex_dir, not beside the search area, so a new layer lands
+    # where the sensors look for their hexagons and only hex_file has to change.
     path, frame = make_grid(
         args.area,
-        ksa_path=args.ksa,
-        output_path=args.output,
+        ksa_path=args.ksa or paths.ksa_path,
+        output_path=args.output or paths.hex_dir / output_name(args.area),
         overwrite=args.overwrite,
     )
     print(f"Wrote {len(frame)} hexagons of {args.area:g} km2 to {path}")

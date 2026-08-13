@@ -24,13 +24,24 @@
 # demand 6.75% of a Planet hexagon - ten times Landsat's kelp density - and
 # would cull good habitat purely because the grid got finer.
 
+# hex_file names the hexagon layer each sensor aggregates into, resolved against
+# hex_dir. It is per sensor because the grid has to suit the pixel size: 10 km2
+# hexagons for Landsat's 30 m pixel down to 1 km2 for Planet's 3 m. Setting it
+# in [defaults] instead points every sensor at one layer. `make-grid` writes
+# into the same hex_dir, so adopting a new grid is a one-line change here -
+# but revisit that sensor's min_max_kelp_count when you do, because the floor
+# counts pixels and so tracks hexagon size.
+
 [defaults]
 hex_dir = "data"
 output_dir = "outputs"
+# Kelp search area, resolved against hex_dir; `make-grid` tessellates its extent.
+ksa_file = "ksa.fgb"
 
 
 [sensors.landsat]
 base_dir = "/mnt/geospatial/Internal/OngoingProjects/Kelp_Explorer/MVP/Landsat_CentralCoast_Inputs/BritishColumbia_quarterly_GeoTIFF_outputs_v02"
+hex_file = "BC_Hex_10km2_PotentialKelpArea.fgb"
 # quarterly_dir defaults to <base_dir>/LSMerged_Quarterly
 # annual_dir    defaults to <base_dir>/Annual_Max and is built by the pipeline
 #               from the quarterly rasters (annual maximum per year).
@@ -39,6 +50,7 @@ min_max_kelp_count = 75
 
 [sensors.s2]
 base_dir = "/mnt/geospatial/Internal/OngoingProjects/SKeMa/quarterly_kelp_maps"
+hex_file = "BC_Hex_5km2_PotentialKelpArea.fgb"
 # quarterly_dir defaults to <base_dir>/v1
 # S2 has no annual-raster convention, so annual_dir must be set explicitly.
 # The notebook left this as a placeholder - point it at the real location.
@@ -48,6 +60,7 @@ min_max_kelp_count = 270
 
 [sensors.planet]
 base_dir = "/mnt/geospatial/Internal/OngoingProjects/Kelp_Explorer/BC_Planet_Kelp_Datasets"
+hex_file = "BC_Hex_1km2_PotentialKelpArea.fgb"
 # Planet reads integer *detections* rasters (one per region per year, e.g.
 # 2024q3_North_Coast_kelp_detections_cog.tif) and calls a pixel kelp when it was
 # detected at least min_detections times. Coverage comes from the companion

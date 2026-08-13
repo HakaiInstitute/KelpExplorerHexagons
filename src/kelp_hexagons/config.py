@@ -36,6 +36,17 @@ MIN_OBSERVATIONS = 3
 #: Field holding the hexagon identifier in the hexagon layers.
 ZONE_FIELD = "GRID_ID"
 
+#: Directory holding the hexagon layers and the kelp search area, when the
+#: config TOML does not say otherwise.
+DEFAULT_HEX_DIR = "data"
+
+#: Where the CSVs and joined hexagon layers go, when the TOML does not say.
+DEFAULT_OUTPUT_DIR = "outputs"
+
+#: Kelp search area layer, resolved against ``hex_dir``. ``make-grid``
+#: tessellates its extent.
+DEFAULT_KSA_FILE = "ksa.fgb"
+
 
 @dataclass(frozen=True)
 class SensorDefaults:
@@ -186,6 +197,83 @@ def _resolve(base: Path, value: str | Path) -> Path:
     return path if path.is_absolute() else (base / path)
 
 
+@dataclass(frozen=True)
+class Paths:
+    """Locations shared by every command, independent of which sensor is run.
+
+    ``make-grid`` needs these without naming a sensor: it builds a hexagon layer
+    rather than reading one, so it has no ``min_max_kelp_count`` and no rasters.
+    """
+
+    #: Directory the relative paths in the TOML were resolved against - the
+    #: file's own directory, or the working directory when there is no file.
+    root: Path
+    hex_dir: Path
+    output_dir: Path
+    ksa_path: Path
+
+    def hex_path(self, hex_file: str | Path) -> Path:
+        """Resolve one hexagon layer name against the configured ``hex_dir``."""
+        return _resolve(self.hex_dir, hex_file)
+
+
+def _read_doc(config_path: Path | None) -> tuple[dict[str, Any], Path]:
+    """Parse the config TOML, and give back the directory paths resolve against."""
+    if config_path is None:
+        return {}, Path.cwd()
+
+    config_path = Path(config_path).expanduser()
+    if not config_path.exists():
+        raise FileNotFoundError(f"Config file not found: {config_path}")
+    return tomllib.loads(config_path.read_text()), config_path.parent.resolve()
+
+
+def _picker(doc: dict[str, Any], sensor: str | None, overrides: dict[str, Any] | None):
+    """Build the lookup applying the precedence rules of :func:`load_config`."""
+    shared = dict(doc.get("defaults", {}))
+    settings = dict(doc.get("sensors", {}).get(sensor, {})) if sensor else {}
+    supplied = {k: v for k, v in (overrides or {}).items() if v is not None}
+
+    def pick(name: str, fallback: Any = None) -> Any:
+        if name in supplied:
+            return supplied[name]
+        if name in settings:
+            return settings[name]
+        if name in shared:
+            return shared[name]
+        return fallback
+
+    return pick, settings
+
+
+def _paths(root: Path, pick) -> Paths:
+    hex_dir = _resolve(root, pick("hex_dir", DEFAULT_HEX_DIR))
+    return Paths(
+        root=root,
+        hex_dir=hex_dir,
+        output_dir=_resolve(root, pick("output_dir", DEFAULT_OUTPUT_DIR)),
+        ksa_path=_resolve(hex_dir, pick("ksa_file", DEFAULT_KSA_FILE)),
+    )
+
+
+def load_paths(
+    config_path: Path | None = None,
+    *,
+    sensor: str | None = None,
+    overrides: dict[str, Any] | None = None,
+) -> Paths:
+    """Resolve the shared hexagon, search area and output locations.
+
+    Reads the same ``[defaults]`` table :func:`load_config` does, so a
+    ``hex_dir`` set there moves both the layers a run reads and the layers
+    ``make-grid`` writes. Naming a ``sensor`` lets that sensor's table override
+    the shared values, as everywhere else.
+    """
+    doc, root = _read_doc(config_path)
+    pick, _ = _picker(doc, sensor.lower() if sensor else None, overrides)
+    return _paths(root, pick)
+
+
 def load_config(
     sensor: str,
     config_path: Path | None = None,
@@ -204,31 +292,11 @@ def load_config(
         )
     defaults = SENSOR_DEFAULTS[key]
 
-    doc: dict[str, Any] = {}
-    root = Path.cwd()
-    if config_path is not None:
-        config_path = Path(config_path).expanduser()
-        if not config_path.exists():
-            raise FileNotFoundError(f"Config file not found: {config_path}")
-        doc = tomllib.loads(config_path.read_text())
-        root = config_path.parent.resolve()
+    doc, root = _read_doc(config_path)
+    pick, settings = _picker(doc, key, overrides)
 
-    shared = dict(doc.get("defaults", {}))
-    settings = dict(doc.get("sensors", {}).get(key, {}))
-    supplied = {k: v for k, v in (overrides or {}).items() if v is not None}
-
-    def pick(name: str, fallback: Any = None) -> Any:
-        if name in supplied:
-            return supplied[name]
-        if name in settings:
-            return settings[name]
-        if name in shared:
-            return shared[name]
-        return fallback
-
-    hex_dir = _resolve(root, pick("hex_dir", "data"))
-    output_dir = _resolve(root, pick("output_dir", "outputs"))
-    hex_path = _resolve(hex_dir, pick("hex_file", defaults.hex_file))
+    paths = _paths(root, pick)
+    hex_path = paths.hex_path(pick("hex_file", defaults.hex_file))
 
     base_dir_value = pick("base_dir")
     base_dir = _resolve(root, base_dir_value) if base_dir_value else None
@@ -277,7 +345,7 @@ def load_config(
             pick("quarterly_dir"), defaults.quarterly_subdir, "quarterly_dir"
         ),
         annual_dir=annual_dir,
-        output_dir=output_dir,
+        output_dir=paths.output_dir,
         file_pattern=file_pattern,
         annual_pattern=pick("annual_pattern", file_pattern),
         force_nodata=pick("force_nodata", defaults.force_nodata),
