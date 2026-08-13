@@ -9,31 +9,33 @@
 # H:\Internal\... in the original ArcPy notebook is /mnt/geospatial/Internal/...
 # here. Adjust the mount point if yours differs.
 #
-# min_max_kelp_count is the eligibility floor: hexagons holding fewer than this
-# many "ever kelp" pixels are dropped from the outputs. It is required, and is
-# per sensor because it counts pixels, so it has to track both pixel size and
-# hexagon size. The original ArcPy notebook used 75 for everything, but 75 was
-# derived from Landsat. Each sensor below holds the same 0.675% of its hexagon:
+# The eligibility floor - hexagons showing too little kelp are dropped from the
+# outputs - is a share of the hexagon, min_kelp_fraction, and defaults to the
+# 0.675% the original ArcPy notebook worked at (its 75 "ever kelp" pixels out of
+# the 11,111 that a 10 km2 hexagon holds at Landsat's 30 m). Each run turns that
+# share into a pixel count from the layer it is given and the rasters it reads:
 #
 #     sensor   hexagon   pixel   px/hexagon   0.675%
 #     landsat   10 km2    30 m       11,111       75
 #     s2         5 km2    10 m       50,000      338
 #     planet     1 km2     3 m      111,111      750
 #
-# Each row tracks the hex_file that sensor is pointed at, so recompute the floor
-# whenever you change one: it is 0.675% of (hexagon area / pixel area).
+# so nothing here has to be recomputed when a sensor is pointed at another grid.
+# The same command against 10 km2 hexagons instead asks S2 for 675 pixels and
+# Planet for 7,500, which is the same habitat density in all six cases.
 #
-# Holding the absolute area constant instead (75 x 900 m2 = 67,500 m2) would
-# demand 6.75% of a Planet hexagon - ten times Landsat's kelp density - and
-# would cull good habitat purely because the grid got finer.
+# Holding a pixel count constant instead cannot do that: 75 px is 0.0675% of a
+# 10 km2 hexagon at 10 m, a filter ten times looser, and 6.75% at Planet's 3 m,
+# which would cull good habitat purely because the grid got finer. Set
+# min_max_kelp_count under a sensor to pin an exact count anyway; it overrides
+# the share, and `kelp-hex inspect` prints whichever floor a run would use.
 
 # hex_file names the hexagon layer each sensor aggregates into, resolved against
 # hex_dir. It is per sensor because the grid has to suit the pixel size: 10 km2
 # hexagons for Landsat's 30 m pixel down to 1 km2 for Planet's 3 m. Setting it
-# in [defaults] instead points every sensor at one layer. `make-grid` writes
-# into the same hex_dir, so adopting a new grid is a one-line change here -
-# but revisit that sensor's min_max_kelp_count when you do, because the floor
-# counts pixels and so tracks hexagon size.
+# in [defaults] instead points every sensor at one layer, and `--hex-file`
+# points one run at one. `make-grid` writes into the same hex_dir, so adopting a
+# new grid is a one-line change here and the floor follows it by itself.
 
 [defaults]
 hex_dir = "data"
@@ -48,19 +50,26 @@ hex_file = "BC_Hex_10km2_PotentialKelpArea.fgb"
 # quarterly_dir defaults to <base_dir>/LSMerged_Quarterly
 # annual_dir    defaults to <base_dir>/Annual_Max and is built by the pipeline
 #               from the quarterly rasters (annual maximum per year).
-min_max_kelp_count = 75
 
 
 [sensors.s2]
 base_dir = "/mnt/geospatial/Internal/OngoingProjects/SKeMa/quarterly_kelp_maps"
 hex_file = "BC_Hex_5km2_PotentialKelpArea.fgb"
-quarterly_dir = "/mnt/geospatial/Internal/OngoingProjects/SKeMa/quarterly_kelp_maps/v5"
-# quarterly_dir defaults to <base_dir>/v1
-# S2 has no annual-raster convention, so annual_dir must be set explicitly.
-# The notebook left this as a placeholder - point it at the real location.
-annual_dir = "/mnt/geospatial/Internal/OngoingProjects/SKeMa/annual_kelp_maps"
-# 0.675% of the 50,000 10 m pixels in a 5 km2 hexagon (337.5, rounded up).
-min_max_kelp_count = 338
+# S2 is read exactly like Planet from v3 on: integer *detections* rasters
+# (2024q3_BC_s2l2a_kelp_detections_cog.tif) thresholded at min_detections, with
+# coverage from the companion *observations* rasters. There is one q3 composite
+# per year, so those same rasters are the annual inputs - quarterly_dir,
+# annual_dir and observations_dir all default to <base_dir>/v5. Point them at
+# another version when one lands; the earlier v1/v2 layout was different
+# (*frequency* rasters averaged into a mean composite) and needs
+# presence_from_detections = false, file_pattern = "*frequency*" and
+# composite_scale = 100.0 as well as the path.
+#
+# min_detections and min_observations default to 3, carried over from Planet.
+# S2 sees a BC pixel a few dozen times in a q3 season, so the bar is worth
+# revisiting against the observation rasters rather than inheriting for good.
+# min_detections = 3
+# min_observations = 3
 
 
 [sensors.planet]
@@ -74,4 +83,3 @@ hex_file = "BC_Hex_1km2_PotentialKelpArea.fgb"
 # annual_dir and observations_dir all default to base_dir.
 # min_detections = 3
 # min_observations = 3
-min_max_kelp_count = 750

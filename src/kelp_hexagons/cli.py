@@ -11,6 +11,7 @@ from rasterio.errors import RasterioIOError
 from kelp_hexagons import rasters
 from kelp_hexagons.config import load_config, load_paths, sensor_names
 from kelp_hexagons.grid import Grid
+from kelp_hexagons.hexagons import hex_area_km2, read_hexagons
 from kelp_hexagons.hexgrid import make_grid, output_name
 from kelp_hexagons.pipeline import (
     MAX_COMPOSITE_PIXELS,
@@ -63,6 +64,17 @@ def build_parser() -> argparse.ArgumentParser:
         "--reuse-max-kelp-count",
         action="store_true",
         help="Take maxKelpCount from the hexagon layer instead of recomputing it.",
+    )
+    run_parser.add_argument(
+        "--all-hexagons",
+        action="store_true",
+        help=(
+            "Summarise every hexagon in the layer instead of only those "
+            "clearing the min_max_kelp_count floor. maxKelpCount is still "
+            "counted - the coverage screening measures against it - but nothing "
+            "is dropped, not for falling short of the floor and not for lying "
+            "outside the rasters; a hexagon no raster reached is reported null."
+        ),
     )
     run_parser.add_argument(
         "--composite",
@@ -210,6 +222,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
         output_formats=tuple(args.output_formats or [".gpkg"]),
         reuse_intermediates=not args.overwrite,
         reuse_max_kelp_count=args.reuse_max_kelp_count,
+        all_hexagons=args.all_hexagons,
         annual_max_dir=args.annual_max_dir,
         composite=args.composite,
     )
@@ -236,7 +249,7 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
     print(f"composite scale   {config.composite_scale}")
     print(f"pixel scaling     {config.px_scaling_factor} m2 per unit cover")
     print(f"quarterly QA      {config.quarterly_pass_fail}")
-    print(f"eligibility floor >= {config.min_max_kelp_count} maxKelpCount pixels")
+    print(f"eligibility floor {_floor_summary(config)}")
 
     listings = [
         ("quarterly", config.quarterly_dir, config.file_pattern),
@@ -266,6 +279,47 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
 
     _report_union_grid(config)
     return 0
+
+
+def _floor_summary(config) -> str:
+    """The eligibility floor, worked out the way the run will work it out.
+
+    A run derives the floor from the layer it is handed and the rasters it
+    finds, so the honest preview reads both here too rather than quoting the
+    fraction and leaving the reader to do the arithmetic. Either can be missing
+    - inspect is often the command you reach for when they are - so the share
+    alone is a fine answer.
+    """
+    share = f"{config.min_kelp_fraction * 100:g}% of each hexagon"
+    if config.min_max_kelp_count is not None:
+        return (
+            f">= {config.min_max_kelp_count} maxKelpCount pixels, pinned in "
+            f"the config (the shared floor is {share})"
+        )
+
+    sizes = _hexagon_and_pixel(config)
+    if sizes is None:
+        return f"{share}, in pixels once the hexagons and the rasters are read"
+    area_km2, pixel_m = sizes
+    floor = config.kelp_count_floor(area_km2, pixel_m**2)
+    return (
+        f">= {floor} maxKelpCount pixels ({share}: {area_km2:g} km2 at {pixel_m:g} m)"
+    )
+
+
+def _hexagon_and_pixel(config) -> tuple[float, float] | None:
+    """Hexagon size in km2 and pixel size in metres, or ``None`` if unreadable."""
+    try:
+        area_km2 = hex_area_km2(read_hexagons(config.hex_path))
+        paths = rasters.list_rasters(config.quarterly_dir, config.file_pattern)
+        if not paths:
+            return None
+        with rasterio.open(paths[0]) as src:
+            if src.crs is not None and src.crs.is_geographic:
+                return None
+            return area_km2, abs(src.transform.a)
+    except OSError, RasterioIOError, ValueError, KeyError:
+        return None
 
 
 def _grid_summary(path: Path) -> str:

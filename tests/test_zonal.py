@@ -81,6 +81,34 @@ def test_counts_and_sums_are_exact(tmp_path, base_percent, zones):
     assert totals["B"] == (100, 10.0 * 80)
 
 
+def test_a_south_up_raster_gives_the_same_answer(tmp_path, base_percent, zones):
+    """Rows running north must not move the data relative to the hexagons.
+
+    The S2 v5 products are stored that way. Zonal statistics work off the
+    raster's own transform, so this should be a no-op - which is worth pinning
+    down, because getting it wrong mirrors every hexagon about the equator of
+    the extent and still produces plausible-looking totals.
+    """
+    from affine import Affine
+    from conftest import CRS_BC, ORIGIN_X, ORIGIN_Y, RES
+
+    north_up = write_raster(
+        tmp_path / "north_up.tif", base_percent, nodata=-128, dtype="int16"
+    )
+    south_up = write_raster(
+        tmp_path / "south_up.tif",
+        np.flipud(base_percent),
+        nodata=-128,
+        dtype="int16",
+        transform=Affine(RES, 0.0, ORIGIN_X, 0.0, RES, ORIGIN_Y - SIZE * RES),
+        crs=CRS_BC,
+    )
+
+    assert as_dict(zonal_stats(south_up, zones, block=4)) == as_dict(
+        zonal_stats(north_up, zones, block=4)
+    )
+
+
 def test_nodata_pixels_are_excluded(tmp_path, base_percent, zones):
     """Nodata must drop out of both count and sum."""
     values = base_percent.copy()
@@ -300,6 +328,48 @@ def test_presence_stats_matches_reference(tmp_path, zones, block):
         zonal_presence_stats(paths, zones, grid, threshold=3, block=block, batch=2)
     )
     assert actual == expected
+
+
+def test_south_up_sources_stream_like_north_up_ones(tmp_path, base_percent, zones):
+    """The streaming path plans tiles from each source's extent.
+
+    An inside-out extent intersects no tile at all, so every hexagon comes back
+    empty and the run stops on "no hexagon reached the minimum maxKelpCount" -
+    which is how the S2 v5 stack first presented.
+    """
+    from affine import Affine
+    from conftest import CRS_BC, ORIGIN_X, ORIGIN_Y, RES
+
+    from kelp_hexagons.grid import Grid
+    from kelp_hexagons.zonal import zonal_stack_stats
+
+    north_up, south_up = [], []
+    for index in range(3):
+        values = base_percent + index
+        north_up.append(
+            write_raster(
+                tmp_path / f"north{index}.tif", values, nodata=-128, dtype="int16"
+            )
+        )
+        south_up.append(
+            write_raster(
+                tmp_path / f"south{index}.tif",
+                np.flipud(values),
+                nodata=-128,
+                dtype="int16",
+                transform=Affine(RES, 0.0, ORIGIN_X, 0.0, RES, ORIGIN_Y - SIZE * RES),
+                crs=CRS_BC,
+            )
+        )
+
+    expected = as_dict(
+        zonal_stack_stats(north_up, zones, Grid.union(north_up), block=6, batch=2)
+    )
+    actual = as_dict(
+        zonal_stack_stats(south_up, zones, Grid.union(south_up), block=6, batch=2)
+    )
+    assert actual == expected
+    assert expected["A"][0] > 0  # the comparison would be vacuous if both were empty
 
 
 def test_presence_is_a_union_not_a_mean(tmp_path, zones):

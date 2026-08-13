@@ -28,7 +28,7 @@ from rasterio.windows import Window
 from shapely import box
 
 from kelp_hexagons.composite import INT16_MAX, INT16_MIN
-from kelp_hexagons.grid import Grid
+from kelp_hexagons.grid import Grid, oriented_bounds
 from kelp_hexagons.hexagons import Zones
 from kelp_hexagons.rasters import effective_nodata, select_band
 
@@ -386,7 +386,7 @@ def _stack_sources(
             sources.append(
                 _StackSource(
                     path=Path(path),
-                    bounds=tuple(src.bounds),
+                    bounds=oriented_bounds(src),
                     band=select_band(src, preferred_band),
                     nodata=effective_nodata(src, force_nodata),
                 )

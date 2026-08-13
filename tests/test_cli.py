@@ -96,6 +96,23 @@ def test_hex_dir_redirects_the_layer_a_sensor_reads(project):
     assert config.hex_path.exists()
 
 
+def test_all_hexagons_reaches_the_run_options(project, monkeypatch):
+    """The flag is only useful if it arrives at the pipeline; check that it does."""
+    from kelp_hexagons import cli
+
+    captured = {}
+
+    def fake_run(config, options):
+        captured["all_hexagons"] = options.all_hexagons
+
+    monkeypatch.setattr(cli, "run", fake_run)
+    main(["run", "--sensor", "landsat", "--all-hexagons"])
+    assert captured["all_hexagons"] is True
+
+    main(["run", "--sensor", "landsat"])
+    assert captured["all_hexagons"] is False
+
+
 def test_a_named_config_that_is_missing_is_an_error(project):
     with pytest.raises(FileNotFoundError):
         main(["make-grid", "2", "--config", "absent.toml"])

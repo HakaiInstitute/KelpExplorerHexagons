@@ -75,8 +75,10 @@ class Grid:
         with rasterio.open(paths[0]) as first:
             crs = first.crs
             res_x, res_y = abs(first.transform.a), abs(first.transform.e)
-            origin_x, origin_y = first.transform.c, first.transform.f
-            left, bottom, right, top = first.bounds
+            left, bottom, right, top = _extent(first, Path(paths[0]).name)
+            # North-west corner of the reference raster: a point on its pixel
+            # lattice whichever way round the rows run.
+            origin_x, origin_y = left, top
 
         for path in paths[1:]:
             with rasterio.open(path) as src:
@@ -96,18 +98,19 @@ class Grid:
                         f"{abs(src.transform.a)} x {abs(src.transform.e)}. "
                         f"Resample the inputs to a common pixel size first."
                     )
-                if not _aligned(src.transform.c - origin_x, res_x) or not _aligned(
-                    src.transform.f - origin_y, res_y
+                src_left, src_bottom, src_right, src_top = _extent(src, path.name)
+                if not _aligned(src_left - origin_x, res_x) or not _aligned(
+                    origin_y - src_top, res_y
                 ):
                     log.warning(
                         "%s is offset from the reference pixel grid; it will be "
                         "snapped with nearest-neighbour resampling",
                         path.name,
                     )
-                left = min(left, src.bounds.left)
-                bottom = min(bottom, src.bounds.bottom)
-                right = max(right, src.bounds.right)
-                top = max(top, src.bounds.top)
+                left = min(left, src_left)
+                bottom = min(bottom, src_bottom)
+                right = max(right, src_right)
+                top = max(top, src_top)
 
         # Snap the union outward to the reference grid so aligned inputs land on
         # exact pixel boundaries.
@@ -122,6 +125,30 @@ class Grid:
             width=width,
             height=height,
         )
+
+
+def oriented_bounds(src) -> tuple[float, float, float, float]:
+    """``(left, bottom, right, top)`` of a raster, corners in the usual order.
+
+    ``BoundingBox`` names its members for a north-up raster, so a south-up one -
+    rows running north, a positive ``transform.e`` - reports a "bottom" above
+    its "top". Everything here wants an ordered box, and an inside-out one is
+    quietly catastrophic: the union collapses to a single row of pixels and
+    intersects nothing, so the run dies reporting that no hexagon overlaps any
+    raster. Not hypothetical - the S2 SKeMa v5 products are written south-up.
+
+    The analysis grid stays north-up whatever the sources do; the warper reads
+    a flipped source into it the right way up.
+    """
+    left, bottom, right, top = src.bounds
+    return min(left, right), min(bottom, top), max(left, right), max(bottom, top)
+
+
+def _extent(src, name: str) -> tuple[float, float, float, float]:
+    """:func:`oriented_bounds`, saying so when a raster turns out to be flipped."""
+    if src.transform.e > 0:
+        log.info("%s is stored south-up; its rows run north", name)
+    return oriented_bounds(src)
 
 
 def _aligned(offset: float, res: float) -> bool:
