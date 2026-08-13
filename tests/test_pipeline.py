@@ -266,6 +266,55 @@ def test_a_pinned_floor_is_used_as_given(hex_path, tmp_path, landsat_dirs):
     assert set(result.annual["GRID_ID"]) == {"A", "B"}
 
 
+def test_all_hexagons_keeps_the_whole_grid(hex_path, tmp_path, landsat_dirs):
+    """--all-hexagons summarises every hexagon, floor or no floor.
+
+    C and D fall well short of the pinned 75 pixels - D never showed kelp at all
+    - and both are summarised anyway, D at zero area.
+    """
+    quarterly, annual = landsat_dirs
+    config = build_config(
+        "landsat",
+        hex_path,
+        tmp_path,
+        quarterly_dir=str(quarterly),
+        annual_dir=str(annual),
+        min_max_kelp_count=75,
+    )
+    result = run(config, RunOptions(block=8, chunk=8, workers=2, all_hexagons=True))
+
+    assert set(result.annual["GRID_ID"]) == {"A", "B", "C", "D"}
+    assert set(result.hexagons["GRID_ID"]) == {"A", "B", "C", "D"}
+    areas = annual_lookup(result.annual)
+    assert areas[("C", 2015)] == pytest.approx(20 * 50 * 9)
+    assert areas[("D", 2015)] == pytest.approx(0.0)
+
+    # The eligible-hexagons CSV becomes the whole grid, geometry included.
+    counts = pl.read_csv(result.config.max_kelp_csv)
+    assert set(counts["GRID_ID"]) == {"A", "B", "C", "D"}
+    written = gpd.read_file(result.config.output_vector_path(".gpkg"))
+    assert set(written["GRID_ID"]) == {"A", "B", "C", "D"}
+
+
+def test_all_hexagons_needs_no_floor_at_all(hex_path, tmp_path, landsat_dirs, caplog):
+    """With nothing to filter on, the floor is never settled or reported."""
+    quarterly, annual = landsat_dirs
+    config = build_config(
+        "landsat",
+        hex_path,
+        tmp_path,
+        quarterly_dir=str(quarterly),
+        annual_dir=str(annual),
+        min_max_kelp_count=None,
+    )
+    with caplog.at_level(logging.INFO):
+        result = run(config, RunOptions(block=8, chunk=8, workers=2, all_hexagons=True))
+
+    assert result.config.min_max_kelp_count is None
+    assert "Eligibility floor" not in caplog.text
+    assert set(result.annual["GRID_ID"]) == {"A", "B", "C", "D"}
+
+
 def test_landsat_reuses_intermediates(hex_path, tmp_path, landsat_dirs):
     """A second run must not rebuild composites, and must give the same answer."""
     quarterly, annual = landsat_dirs

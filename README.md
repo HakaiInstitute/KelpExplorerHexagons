@@ -116,9 +116,34 @@ show up immediately if the two sets do not cover the same years.
 Useful flags: `--overwrite` (rebuild composites instead of reusing them),
 `--annual-max-dir` (write derived Landsat annual maxima somewhere other than the
 source share, e.g. when it is read-only), `--reuse-max-kelp-count` (take
-`maxKelpCount` from the hexagon layer rather than recomputing it), `--hex-file`
+`maxKelpCount` from the hexagon layer rather than recomputing it),
+`--all-hexagons` (summarise the whole grid, see below), `--hex-file`
 and `--hex-dir` (aggregate into a different hexagon layer), `--workers`,
 `--block`, `--chunk`.
+
+### Summarising every hexagon
+
+`--all-hexagons` drops the eligibility filter, so every hexagon in the layer is
+summarised rather than only those clearing `min_max_kelp_count`:
+
+```bash
+uv run kelp-hex run --sensor landsat --all-hexagons
+```
+
+`min_max_kelp_count` is then neither read nor derived — a sensor with no count
+pinned, or a grid whose pixel size cannot supply one, runs regardless.
+
+`maxKelpCount` is still counted, because it is not only the filter: the
+pass/fail screening asks what share of a hexagon's kelp pixels were observed in
+a given year, and it is `maxKelpCount` that share is measured against. So the
+flag does not make a run cheaper — the composite (or the streamed equivalent) is
+built either way — it only widens what comes out.
+
+Read the extra hexagons with that in mind. A hexagon that never showed kelp has
+a `maxKelpCount` of zero, so there is nothing for its coverage to fall short of:
+its years pass trivially and report `0` m² of kelp. That is a statement about a
+hexagon with no kelp in it, not about a year that was confidently observed to be
+empty. The usual runs exist to keep exactly those rows out.
 
 `extract-band` is available if you want the two-band merged Landsat rasters
 materialised as single-band files, as the notebook did. It is not required — the
@@ -181,7 +206,7 @@ Landsat run over the 10 km² grid writes:
 
 | File | Contents |
 |---|---|
-| `Landsat_Kelp_10km2Hex_max_kelp_count.csv` | `maxKelpCount` for the hexagons that cleared the cutoff |
+| `Landsat_Kelp_10km2Hex_max_kelp_count.csv` | `maxKelpCount` for the hexagons that cleared the cutoff (every hexagon under `--all-hexagons`) |
 | `Landsat_Kelp_10km2Hex_yearly_pass_fail.csv` | 1 = year usable, 0 = screened out, one column per year |
 | `Landsat_Kelp_10km2Hex_annual_filtered.csv` | `nKelp_Sum_<year>` = kelp area in m², blank where the year failed |
 | `Landsat_Kelp_10km2Hex.gpkg` | The above joined to the hexagon geometries |

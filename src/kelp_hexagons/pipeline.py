@@ -8,7 +8,8 @@ Pipeline
    pixels they hold - 0.675%, which is 75 pixels of a 10 km2 Landsat hexagon,
    338 of a 5 km2 S2 one and 750 of a 1 km2 Planet one. The floor is worked out
    per run from the hexagon size and the pixel size, so the same sensor swept
-   across several grids is filtered equally strictly on each.
+   across several grids is filtered equally strictly on each. ``all_hexagons``
+   skips this step and summarises the whole grid.
 4. Screen each hexagon-year on observation coverage (see :mod:`passfail`).
 5. Sum the annual rasters per hexagon, scale to square metres, null out failures.
 6. Write the CSVs and the joined hexagon layer.
@@ -88,6 +89,10 @@ class RunOptions:
     reuse_intermediates: bool = True
     #: Take ``maxKelpCount`` from the hexagon layer instead of recomputing it.
     reuse_max_kelp_count: bool = False
+    #: Summarise every hexagon instead of only the eligible ones. maxKelpCount
+    #: is still counted - the coverage screening measures against it - but no
+    #: hexagon is dropped for falling short of the floor.
+    all_hexagons: bool = False
     #: Where to write derived Landsat annual maxima (defaults to the annual dir).
     annual_max_dir: Path | None = None
     #: Whether to write the mean composite to disk: "auto", "always" or "never".
@@ -178,6 +183,51 @@ def _settle_floor(config: SensorConfig, area_km2: float, grid: Grid) -> SensorCo
     return replace(config, min_max_kelp_count=floor)
 
 
+def _eligible_hexagons(
+    config: SensorConfig, max_kelp: pl.DataFrame, options: RunOptions
+) -> pl.DataFrame:
+    """The hexagons the rest of the run summarises.
+
+    Normally that is the ones clearing the eligibility floor. ``all_hexagons``
+    keeps every hexagon instead, for when the point of the run is to describe the
+    whole grid rather than the kelp beds in it.
+
+    ``maxKelpCount`` is counted either way, because it is not only the filter:
+    the coverage screening asks what share of a hexagon's kelp pixels were
+    observed, and that share is measured against this count. A hexagon that
+    never showed kelp therefore has nothing to measure against, so its years
+    pass trivially and report an area of zero - true, but a statement about a
+    hexagon with no kelp in it, not a year of confidently observed emptiness.
+    """
+    if options.all_hexagons:
+        log.info(
+            "Summarising all %d hexagons; the eligibility floor is off, so "
+            "hexagons with little or no kelp are kept and their coverage "
+            "screening is correspondingly weak.",
+            max_kelp.height,
+        )
+        if max_kelp.is_empty():
+            raise RuntimeError(
+                "The hexagon layer is empty, so there is nothing to summarise."
+            )
+        return max_kelp
+
+    eligible = max_kelp.filter(pl.col("maxKelpCount") >= config.min_max_kelp_count)
+    log.info(
+        "%d of %d hexagons have maxKelpCount >= %d",
+        eligible.height,
+        max_kelp.height,
+        config.min_max_kelp_count,
+    )
+    if eligible.is_empty():
+        raise RuntimeError(
+            "No hexagon reached the minimum maxKelpCount; check that the rasters "
+            "and hexagons overlap and that nodata is set correctly. Pass "
+            "--all-hexagons to summarise the whole grid without the floor."
+        )
+    return eligible
+
+
 def run(config: SensorConfig, options: RunOptions | None = None) -> RunResult:
     """Run the full aggregation for one sensor."""
     options = options or RunOptions()
@@ -209,24 +259,14 @@ def run(config: SensorConfig, options: RunOptions | None = None) -> RunResult:
         grid.resolution[0],
         grid.crs,
     )
-    config = _settle_floor(config, area_km2, grid)
+    if not options.all_hexagons:
+        config = _settle_floor(config, area_km2, grid)
 
     mean_raster = _build_mean_composite(config, quarterly, grid, options)
     max_kelp = _max_kelp_count(
         config, hexagons, quarterly, grid, mean_raster, zones, options
     )
-    eligible = max_kelp.filter(pl.col("maxKelpCount") >= config.min_max_kelp_count)
-    log.info(
-        "%d of %d hexagons have maxKelpCount >= %d",
-        eligible.height,
-        max_kelp.height,
-        config.min_max_kelp_count,
-    )
-    if eligible.is_empty():
-        raise RuntimeError(
-            "No hexagon reached the minimum maxKelpCount; check that the rasters "
-            "and hexagons overlap and that nodata is set correctly."
-        )
+    eligible = _eligible_hexagons(config, max_kelp, options)
 
     annual_refs = _annual_rasters(config, quarterly, options)
     if config.presence_from_detections:

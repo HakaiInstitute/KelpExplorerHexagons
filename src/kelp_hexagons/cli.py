@@ -66,6 +66,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="Take maxKelpCount from the hexagon layer instead of recomputing it.",
     )
     run_parser.add_argument(
+        "--all-hexagons",
+        action="store_true",
+        help=(
+            "Summarise every hexagon instead of only those clearing the "
+            "min_max_kelp_count floor. maxKelpCount is still counted - the "
+            "coverage screening measures against it - but nothing is dropped "
+            "for falling short of it."
+        ),
+    )
+    run_parser.add_argument(
         "--composite",
         choices=["auto", "always", "never"],
         default="auto",
@@ -211,6 +221,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
         output_formats=tuple(args.output_formats or [".gpkg"]),
         reuse_intermediates=not args.overwrite,
         reuse_max_kelp_count=args.reuse_max_kelp_count,
+        all_hexagons=args.all_hexagons,
         annual_max_dir=args.annual_max_dir,
         composite=args.composite,
     )
