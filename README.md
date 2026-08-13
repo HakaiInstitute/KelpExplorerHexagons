@@ -11,13 +11,18 @@ and **PlanetScope**.
 | | Landsat | Sentinel-2 | Planet |
 |---|---|---|---|
 | Hexagons | `BC_Hex_10km2` | `BC_Hex_5km2` | `BC_Hex_1km2` |
-| File filter | all GeoTIFFs | `*frequency*` | `*detections*` |
-| Pixel values | percent cover (0-100) | fraction (0-1) | detection count (integer) |
-| Kelp presence | mean composite > 0 | mean composite > 0 | detected ≥ 3 times |
+| File filter | all GeoTIFFs | `*detections*` | `*detections*` |
+| Pixel values | percent cover (0-100) | detection count (integer) | detection count (integer) |
+| Kelp presence | mean composite > 0 | detected ≥ 3 times | detected ≥ 3 times |
 | Nodata | forced to -128 | from the file | from the file |
-| Area per unit cover | 9 m² (30 m pixel) | 100 m² (10 m pixel) | 9 m² per present pixel |
-| Quality screening | per quarter | per year | per year, from `*observations*` |
-| Annual rasters | built from the quarterly stack | supplied | same files as input |
+| Area per unit cover | 9 m² (30 m pixel) | 100 m² per present pixel | 9 m² per present pixel |
+| Quality screening | per quarter | per year, from `*observations*` | per year, from `*observations*` |
+| Annual rasters | built from the quarterly stack | same files as input | same files as input |
+
+Sentinel-2 moved onto Planet's route at **v5** of the SKeMa product, which ships
+the same detections / observations / fraction triple. The older v1–v2 layout
+(`*frequency*` rasters averaged into a composite) is still a config away — see
+[Sentinel-2 and Planet](#sentinel-2-and-planet-detections-not-composites).
 
 ## Install
 
@@ -37,8 +42,8 @@ you move them — see [Hexagon layers](#hexagon-layers) below.
 base_dir = "/mnt/geospatial/Internal/OngoingProjects/Kelp_Explorer/MVP/Landsat_CentralCoast_Inputs/BritishColumbia_quarterly_GeoTIFF_outputs_v01"
 ```
 
-Sub-directories follow the notebook's conventions (`LSMerged_Quarterly`,
-`Annual_Max`, `v1`), so `base_dir` is usually all you need. Anything can be
+Sub-directories follow each product's convention (`LSMerged_Quarterly`,
+`Annual_Max`, `v5`), so `base_dir` is usually all you need. Anything can be
 overridden per-run on the command line.
 
 ### Hexagon layers
@@ -75,10 +80,23 @@ name; `-o` still sets the whole path. On `make-grid`, `--hex-dir` moves the
 output only — the search area keeps coming from `ksa_file`, since the flag reads
 as "write it here".
 
-Changing a sensor's hexagon size means revisiting its `min_max_kelp_count` in
-the same table — the eligibility floor counts pixels, so it tracks hexagon size.
-`kelp-hex inspect --sensor <name>` prints the layer that resolved, so it is
-worth a look after editing.
+Changing a sensor's hexagon size needs nothing else changed: the eligibility
+floor is a share of the hexagon and is worked out per run from the layer and the
+rasters in front of it (see [The eligibility
+floor](#the-eligibility-floor)). `kelp-hex inspect --sensor <name>` prints both
+the layer that resolved and the floor that follows from it, so it is worth a
+look after editing.
+
+Sweeping one sensor across several grids is therefore just a loop:
+
+```fish
+for hex in 10 5 1
+    uv run kelp-hex run --sensor s2 --hex-file BC_Hex_"$hex"km2_PotentialKelpArea.fgb
+end
+```
+
+Each run asks for 0.675% of its own hexagon — 675, 338 and 68 pixels at S2's
+10 m — and names its outputs for the grid, so the three sit side by side.
 
 ## Use
 
@@ -135,13 +153,12 @@ uv run kelp-hex make-grid 2       # -> data/BC_Hex_2km2_PotentialKelpArea.fgb
 ```toml
 [sensors.landsat]
 hex_file = "BC_Hex_2km2_PotentialKelpArea.fgb"
-min_max_kelp_count = 15           # 0.675% of 2 km2 at 30 m, not 10 km2's 75
 ```
 
-Revisit `min_max_kelp_count` whenever you do this — the floor counts pixels, so
-it has to track the new hexagon size. The grids are anchored to the search
-area's own extent, so a new layer will not line up hexagon-for-hexagon with the
-supplied ones even at a matching size.
+The eligibility floor comes along by itself — 15 pixels for 2 km² at 30 m, where
+10 km² asks 75. The grids are anchored to the search area's own extent, so a new
+layer will not line up hexagon-for-hexagon with the supplied ones even at a
+matching size.
 
 Building the full BC grid at 1 km² takes about 8 seconds: 605,642 candidate
 hexagons tessellate the extent, and 37,463 of them survive the filter.
@@ -197,31 +214,34 @@ identifiable only by column order. Any other format keeps the full names.
 multiplied by the sensor's area-per-unit-cover factor. For Planet the "cover" is
 binary, so the figure is the number of present pixels × 9 m².
 
-## Planet: presence from detection counts
+## Sentinel-2 and Planet: detections, not composites
 
-Planet does not go through the mean composite at all. Its rasters are integer
-counts, one pair per region per year:
+Neither goes through the mean composite. Both ship integer counts in pairs —
+Planet one pair per region per year, S2 (from v3 on) one BC-wide pair per year:
 
 | File | Meaning |
 |---|---|
 | `2024q3_North_Coast_kelp_detections_cog.tif` | times kelp was detected in that pixel |
 | `2024q3_Haida_Gwaii_observations_cog.tif` | times that pixel was looked at |
+| `2024q3_BC_s2l2a_kelp_detections_cog.tif` | the same, for Sentinel-2 |
+| `2024q3_BC_s2l2a_observations_cog.tif` | |
 
 A pixel holds kelp in a year when it was detected at least **3** times, giving a
 binary presence layer that is streamed rather than written. From it:
 
 - **`maxKelpCount`** = pixels that cleared the bar in *any* year — a pixel-wise
   OR across years, not an average, so a single good year is enough.
-- **Annual area** = pixels that cleared the bar *that* year × 9 m². Sub-pixel
-  cover is deliberately discarded; presence is binary.
+- **Annual area** = pixels that cleared the bar *that* year × the pixel's own
+  area, 9 m² for Planet and 100 m² for S2. Sub-pixel cover is deliberately
+  discarded; presence is binary.
 - **Coverage** comes from the observations rasters: a pixel counts as observed
   only if it was looked at at least **3** times. A pixel seen fewer times could
   never reach 3 detections, so counting it would let a thin image stack read as
   "looked at, no kelp" instead of as missing data. The usual 75 % rule then
   applies against `maxKelpCount`.
-- **Eligibility**: hexagons need `maxKelpCount >= 750` at Planet's 3 m pixel —
-  the same 0.675 % of the hexagon that Landsat's 75 represents. See
-  [Deliberate differences](#deliberate-differences-from-the-notebook).
+- **Eligibility**: 750 pixels for a 1 km² Planet hexagon, 338 for a 5 km² S2
+  one — the same 0.675% of the hexagon that Landsat's 75 represents. See
+  [The eligibility floor](#the-eligibility-floor).
 
 These thresholds live per sensor in `sensors.toml`:
 
@@ -229,17 +249,24 @@ These thresholds live per sensor in `sensors.toml`:
 [sensors.planet]
 min_detections = 3         # optional, defaults to 3
 min_observations = 3       # optional, defaults to 3
-min_max_kelp_count = 750   # required, no default; see below
 observations_dir = "..."   # defaults to the annual dir
 ```
 
-`min_max_kelp_count` is **required** and has no fallback. It counts pixels, so a
-value inherited from another sensor is not merely unset but silently wrong —
-Landsat's 75 would make the filter ten times looser at Planet's 3 m pixel — so
-`load_config` raises rather than guess.
+The two S2 thresholds are carried over from Planet rather than derived for
+Sentinel-2, which sees a BC pixel a few dozen times in a q3 season — worth
+revisiting against the observation rasters.
 
-Landsat and Sentinel-2 are untouched by this and still composite fractional or
-percent cover as before.
+Landsat still composites percent cover as before, and so does S2 if you point it
+at the v1/v2 `*frequency*` rasters, which need three settings as well as a path:
+
+```toml
+[sensors.s2]
+quarterly_dir = ".../quarterly_kelp_maps/v1"
+annual_dir = "..."                  # v1/v2 have no annual product of their own
+file_pattern = "*frequency*"
+presence_from_detections = false
+composite_scale = 100.0             # fractions (0-1) read as percent
+```
 
 ## How it maps to the ArcPy notebook
 
@@ -272,42 +299,56 @@ which leaves the source data untouched and removes an entire intermediate folder
    sensor tiled into regions the last file processed won. Hexagons straddling a
    tile boundary lost the other tile's contribution. Tiles are now aggregated.
 3. **Inputs are never mutated.** See the table above.
-4. **Planet no longer composites at all.** The notebook averaged the fraction
-   rasters, scaled to 0-100, wrote mask rasters and thresholded the result.
-   Planet now thresholds detection counts directly (≥ 3) and takes coverage from
-   the observations rasters. Landsat and Sentinel-2 keep the notebook's logic.
-5. **The eligibility floor scales with the grid, and is configuration.** The
-   notebook applied its `maxKelpCount >= 75` to every sensor, but 75 was derived
-   from Landsat's 30 m pixel in a 10 km² hexagon. Each sensor now sets
-   `min_max_kelp_count` in `sensors.toml` to the count holding the same
-   **0.675%** of the hexagon, so the filter keeps its selectivity:
-
-   | Sensor | Hexagon | Pixel | px/hexagon | `min_max_kelp_count` |
-   |---|---|---|---|---|
-   | Landsat | 10 km² | 30 m | 11,111 | 75 |
-   | Sentinel-2 | 5 km² | 10 m | 50,000 | 338 |
-   | Planet | 1 km² | 3 m | 111,111 | 750 |
-
-   Each row tracks the `hex_file` that sensor is pointed at, so the floor has to
-   be recomputed whenever the grid changes — `test_config` derives it from the
-   configured layer and fails if the two drift apart.
-
-   Holding the *absolute* area constant instead (75 × 900 m² = 67,500 m²) would
-   demand 6.75% of a Planet hexagon — ten times Landsat's kelp density — and cull
-   perfectly good habitat purely because the grid got finer.
+4. **Planet and Sentinel-2 no longer composite at all.** The notebook averaged
+   the fraction rasters, scaled to 0-100, wrote mask rasters and thresholded the
+   result. Both now threshold detection counts directly (≥ 3) and take coverage
+   from the observations rasters. Landsat keeps the notebook's logic.
+5. **The eligibility floor is a share of the hexagon, not a pixel count.** See
+   [The eligibility floor](#the-eligibility-floor) below.
 
 Everything else — the 75% coverage rule, the July rule, the
 scaling factors, cell-centre zone assignment — is unchanged. The screening logic
 is verified against a verbatim port of the notebook's algorithm on randomised
 inputs (`tests/test_passfail.py`).
 
+## The eligibility floor
+
+Hexagons that showed kelp in too little of their area are dropped from the
+outputs. The notebook applied `maxKelpCount >= 75` to every sensor, but 75 was
+derived from Landsat: 0.675% of the 11,111 pixels a 10 km² hexagon holds at
+30 m. Here that **0.675%** is the setting (`min_kelp_fraction`), and each run
+turns it into a pixel count from the hexagon layer it was given and the pixel
+size of the rasters it read:
+
+| Sensor | Hexagon | Pixel | px/hexagon | floor |
+|---|---|---|---|---|
+| Landsat | 10 km² | 30 m | 11,111 | 75 |
+| Sentinel-2 | 5 km² | 10 m | 50,000 | 338 |
+| Planet | 1 km² | 3 m | 111,111 | 750 |
+
+Nothing has to be recomputed when a sensor is pointed at another grid — the
+whole table is one division — and the same command against 10 km² hexagons asks
+S2 for 675 and Planet for 7,500, which is the same habitat density in all six
+cases. Both `run` (in the log) and `inspect` print the floor they arrived at,
+with the hexagon and pixel size it came from.
+
+A pixel count cannot do that, which is why it is no longer how this is
+configured: 75 px is 0.0675% of a 10 km² hexagon at 10 m — a filter ten times
+looser — and 6.75% at Planet's 3 m, ten times stricter, culling good habitat
+purely because the grid got finer. Holding the *absolute* area constant
+(75 × 900 m² = 67,500 m²) has exactly the same problem.
+
+To pin an exact count anyway, set `min_max_kelp_count` under a sensor; it
+overrides the share, and the run says so in the log alongside what the share
+would have asked for.
+
 ## Regional tiles and the mean composite
 
-Sentinel-2 and Planet ship one raster per region per year — `2023q3_Haida_Gwaii_...`, `2023q3_Salish_Sea_...`, and so on — because a single BC-wide raster would be unmanageable. The union of those regions spans the entire coast, so compositing them into one file would mean a **67 Gpx / 134 GB** raster at 3 m. Landsat, at 30 m, is only 0.7 Gpx and composites fine.
+Planet ships one raster per region per year — `2023q3_Haida_Gwaii_...`, `2023q3_Salish_Sea_...`, and so on — because a single BC-wide raster would be unmanageable at 3 m. The union of those regions spans the entire coast, so compositing them into one file would mean a **67 Gpx / 134 GB** raster. Sentinel-2 does ship BC-wide, at 6 Gpx per raster, and Landsat at 30 m is only 0.7 Gpx and composites fine.
 
 The mean composite exists solely to compute `maxKelpCount`, and the hexagons cover under 5% of that bounding box. So when the union grid is too large, the pipeline skips writing the composite and streams `maxKelpCount` directly off the raster stack instead: each tile is reduced in memory, thresholded, accumulated per hexagon, and discarded. Tiles that miss every hexagon, or every raster, are never read at all — for a six-region stack that is 40 tiles out of 40,183.
 
-Planet always takes the streaming route, since presence is a per-year threshold rather than an average and there is no composite to write. `--composite` therefore has no effect on it.
+Planet and Sentinel-2 always take the streaming route, since presence is a per-year threshold rather than an average and there is no composite to write. `--composite` therefore has no effect on them.
 
 For the sensors that do composite, both routes are verified to produce identical counts (`tests/test_zonal.py`), including the truncation to int16 that decides borderline pixels. Control it with:
 
@@ -343,6 +384,16 @@ one that is 60% cloud **fails**. Only partially observed quarters can fail a
 hexagon-year. This is faithful to the original, but it is worth deciding whether
 it is what you want.
 
+Rasters may be stored **south-up** — rows running north, a positive
+`transform.e`, as the S2 v5 products are. `rasterio`'s bounding box names its
+corners for a north-up raster, so such a raster reports a "bottom" above its
+"top"; taken at face value the union extent comes out inside out and collapses
+to a single row of pixels that intersects nothing, and the run stops with "No
+hexagon reached the minimum maxKelpCount". Extents are ordered before use
+(`grid.oriented_bounds`), the analysis grid is always north-up, and the warper
+reads flipped sources into it the right way up. A run says which of its inputs
+are stored that way.
+
 ## Performance
 
 Full run over the real 6,354-hexagon 10 km² layer with eight 24 Mpx quarterly
@@ -368,9 +419,10 @@ GDAL_CACHEMAX=256 uv run kelp-hex run --sensor landsat
 uv run pytest
 ```
 
-82 tests covering grid alignment, zonal statistics (against a brute-force
-reference), Planet's detection thresholding, the screening logic (against the
-ported notebook algorithm), configuration, and end-to-end runs for every sensor.
+149 tests covering grid alignment, zonal statistics (against a brute-force
+reference), detection thresholding, the eligibility floor, the screening logic
+(against the ported notebook algorithm), configuration, and end-to-end runs for
+every sensor.
 
 ## Layout
 

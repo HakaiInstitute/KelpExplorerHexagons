@@ -15,16 +15,12 @@ ksa_file = "search_area.fgb"
 
 [sensors.landsat]
 base_dir = "rasters/landsat"
-min_max_kelp_count = 75
 
 [sensors.s2]
 base_dir = "rasters/s2"
-annual_dir = "rasters/s2_annual"
-min_max_kelp_count = 270
 
 [sensors.planet]
 base_dir = "rasters/planet"
-min_max_kelp_count = 750
 """
 
 #: The config the pipeline actually ships with, as opposed to the fixture above.
@@ -54,15 +50,42 @@ def test_landsat_paths_follow_the_notebook_layout(config_file, tmp_path):
     assert config.derive_annual_max is True
 
 
-def test_s2_uses_its_own_subdir_and_explicit_annual_dir(config_file, tmp_path):
+def test_s2_reads_the_v5_products_the_way_planet_does(config_file, tmp_path):
+    """From v3 on, S2 ships detections, observations and fractional cover.
+
+    One q3 composite per year, so the annual rasters are the quarterly ones.
+    """
     config = load_config("s2", config_file)
+    assert config.quarterly_dir == tmp_path / "rasters/s2/v5"
+    assert config.annual_dir == tmp_path / "rasters/s2/v5"
+    assert config.observations_dir == tmp_path / "rasters/s2/v5"
+    assert config.hex_path.name == "BC_Hex_5km2_PotentialKelpArea.fgb"
+    assert config.file_pattern == "*detections*"
+    assert config.observations_pattern == "*observations*"
+    assert config.presence_from_detections is True
+    assert config.px_scaling_factor == 100  # 10 m pixel, whole pixels of area
+    assert config.composite_scale == 1.0  # counts, not fractions
+    assert config.quarterly_pass_fail is False
+
+
+def test_the_older_s2_frequency_layout_is_still_configurable(tmp_path):
+    """v1/v2 averaged *frequency* rasters into a composite; config can say so."""
+    path = tmp_path / "sensors.toml"
+    path.write_text(
+        "[sensors.s2]\n"
+        'base_dir = "rasters/s2"\n'
+        'quarterly_dir = "rasters/s2/v1"\n'
+        'annual_dir = "rasters/s2_annual"\n'
+        'file_pattern = "*frequency*"\n'
+        "presence_from_detections = false\n"
+        "composite_scale = 100.0\n"
+    )
+    config = load_config("s2", path)
     assert config.quarterly_dir == tmp_path / "rasters/s2/v1"
     assert config.annual_dir == tmp_path / "rasters/s2_annual"
-    assert config.hex_path.name == "BC_Hex_5km2_PotentialKelpArea.fgb"
     assert config.file_pattern == "*frequency*"
-    assert config.px_scaling_factor == 100
-    assert config.composite_scale == 100.0
-    assert config.quarterly_pass_fail is False
+    assert config.presence_from_detections is False
+    assert config.observations_dir is None
 
 
 def test_planet_reuses_the_base_dir_for_both_stages(config_file, tmp_path):
@@ -92,29 +115,60 @@ def test_planet_thresholds_can_be_overridden(config_file):
 #: Pixel size in metres per sensor, which with the hexagon size fixes the floor.
 PIXEL_METRES = {"landsat": 30.0, "s2": 10.0, "planet": 3.0}
 
-#: The fraction of a hexagon that has to be "ever kelp" for it to be eligible.
-GOOD_FRACTION = 0.00675
+#: The floor each shipped sensor works out for the grid it is pointed at.
+SHIPPED_FLOORS = {"landsat": 75, "s2": 338, "planet": 750}
 
 
-def test_shipped_config_scales_the_floor_with_pixel_and_hexagon_size():
-    """Every sensor in sensors.toml keeps hexagons holding the same 0.675%.
+def test_the_shipped_floors_are_the_numbers_the_notebook_worked_at():
+    """0.675% of each sensor's own grid: 75 Landsat, 338 S2, 750 Planet.
 
-    75 px of 11,111 (Landsat 10 km2 / 30 m) is 0.675%; the same fraction of
-    50,000 px (S2 5 km2 / 10 m) is 338 and of 111,111 px (Planet 1 km2 / 3 m)
-    is 750. Derived from each sensor's *own* hex_file rather than hardcoded, so
-    that repointing a sensor at another grid without revisiting its floor fails
-    here instead of silently loosening the filter - which is exactly what
-    happened when s2 moved from the 4 km2 layer to the 5 km2 one.
+    75 px of the 11,111 in a 10 km2 hexagon at 30 m is where the figure comes
+    from; the same share of 50,000 px (S2 5 km2 / 10 m) is 338, and of 111,111
+    px (Planet 1 km2 / 3 m) is 750. Read off each sensor's *own* hex_file, so
+    the arithmetic is checked rather than the constants being restated.
     """
     for sensor, pixel_m in PIXEL_METRES.items():
         config = load_config(sensor, SHIPPED_CONFIG)
-        hexagon_m2 = _hexagon_area_km2(config.hex_path) * 1e6
-        expected = round(hexagon_m2 / pixel_m**2 * GOOD_FRACTION)
-        assert config.min_max_kelp_count == expected, (
+        assert config.min_max_kelp_count is None, f"{sensor} pins a pixel count"
+        area_km2 = _hexagon_area_km2(config.hex_path)
+        floor = config.kelp_count_floor(area_km2, pixel_m**2)
+        assert floor == SHIPPED_FLOORS[sensor], (
             f"{sensor}: {config.hex_path.name} holds "
-            f"{hexagon_m2 / pixel_m**2:.0f} pixels, so the 0.675% floor is "
-            f"{expected}, not {config.min_max_kelp_count}"
+            f"{area_km2 * 1e6 / pixel_m**2:.0f} pixels, so the "
+            f"{config.min_kelp_fraction:.5g} share is {floor}"
         )
+
+
+def test_the_floor_follows_the_hexagon_size(config_file):
+    """The point of holding a share: one sensor, several grids, one strictness."""
+    config = load_config("s2", config_file)
+    assert config.kelp_count_floor(1, 100) == 68  # 10,000 px at 10 m -> 67.5
+    assert config.kelp_count_floor(5, 100) == 338  # 50,000 px -> 337.5
+    assert config.kelp_count_floor(10, 100) == 675
+
+
+def test_the_floor_follows_the_pixel_size(config_file):
+    """The same hexagon holds nine times the pixels at 10 m that it does at 30 m."""
+    config = load_config("landsat", config_file)
+    assert config.kelp_count_floor(10, 30**2) == 75
+    assert config.kelp_count_floor(10, 10**2) == 675
+    assert config.kelp_count_floor(10, 3**2) == 7500
+
+
+def test_a_hexagon_measured_a_hair_over_does_not_cost_a_pixel(config_file):
+    """Measured areas land on 10.000000000000007 km2, not 10."""
+    config = load_config("landsat", config_file)
+    assert config.kelp_count_floor(10.000000000000007, 30**2) == 75
+
+
+def test_the_share_itself_can_be_changed(tmp_path):
+    path = tmp_path / "sensors.toml"
+    path.write_text(
+        '[defaults]\nmin_kelp_fraction = 0.01\n\n[sensors.landsat]\nbase_dir = "r"\n'
+    )
+    config = load_config("landsat", path)
+    assert config.min_kelp_fraction == 0.01
+    assert config.kelp_count_floor(10, 30**2) == 112  # 11,111 px -> 111.1
 
 
 def _hexagon_area_km2(hex_path: Path) -> float:
@@ -225,24 +279,16 @@ def test_shared_paths_can_be_read_for_one_sensor(config_file, tmp_path):
     )
 
 
-def test_eligibility_floor_can_be_overridden(config_file):
+def test_an_exact_floor_can_still_be_pinned(config_file):
+    """A count named outright wins; the pipeline says so in the log and moves on."""
     config = load_config("planet", config_file, overrides={"min_max_kelp_count": 500})
     assert config.min_max_kelp_count == 500
 
 
-def test_an_unset_eligibility_floor_is_rejected(tmp_path):
-    """Never inherit another sensor's floor - it counts pixels, so it is wrong."""
-    path = tmp_path / "sensors.toml"
-    path.write_text('[sensors.planet]\nbase_dir = "rasters/planet"\n')
-    with pytest.raises(ValueError, match="min_max_kelp_count is not configured"):
-        load_config("planet", path)
-
-
-def test_the_other_sensors_do_not_use_detections(config_file):
-    for sensor in ("landsat", "s2"):
-        config = load_config(sensor, config_file)
-        assert config.presence_from_detections is False
-        assert config.observations_dir is None
+def test_landsat_does_not_use_detections(config_file):
+    config = load_config("landsat", config_file)
+    assert config.presence_from_detections is False
+    assert config.observations_dir is None
 
 
 def test_overrides_beat_the_toml(config_file, tmp_path):
@@ -258,9 +304,10 @@ def test_none_overrides_are_ignored(config_file, tmp_path):
     assert config.quarterly_dir == tmp_path / "rasters/landsat/LSMerged_Quarterly"
 
 
-def test_s2_without_an_annual_dir_is_rejected(tmp_path):
+def test_a_sensor_without_any_raster_location_is_rejected(tmp_path):
+    """The subdir conventions need a base_dir to hang off."""
     path = tmp_path / "partial.toml"
-    path.write_text('[sensors.s2]\nbase_dir = "rasters/s2"\n')
+    path.write_text('[sensors.s2]\nhex_file = "grid.fgb"\n')
     with pytest.raises(ValueError, match="annual_dir is not configured"):
         load_config("s2", path)
 

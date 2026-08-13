@@ -4,9 +4,11 @@ Pipeline
 --------
 1. Build a mean composite over every quarterly raster (union extent).
 2. ``maxKelpCount`` per hexagon = pixels where the composite is above zero.
-3. Keep hexagons with ``maxKelpCount >= min_max_kelp_count``, set per sensor in
-   ``sensors.toml`` (75 Landsat, 338 S2, 750 Planet - the same 0.675% of the
-   hexagon, since the floor counts pixels and so tracks pixel and hexagon size).
+3. Keep hexagons whose ``maxKelpCount`` reaches ``min_kelp_fraction`` of the
+   pixels they hold - 0.675%, which is 75 pixels of a 10 km2 Landsat hexagon,
+   338 of a 5 km2 S2 one and 750 of a 1 km2 Planet one. The floor is worked out
+   per run from the hexagon size and the pixel size, so the same sensor swept
+   across several grids is filtered equally strictly on each.
 4. Screen each hexagon-year on observation coverage (see :mod:`passfail`).
 5. Sum the annual rasters per hexagon, scale to square metres, null out failures.
 6. Write the CSVs and the joined hexagon layer.
@@ -106,11 +108,12 @@ class RunResult:
     outputs: list[Path] = field(default_factory=list)
     #: The config as the run actually used it. Worth reading back rather than
     #: reusing your own: a layer whose name carries no hexagon size gets one
-    #: measured from its geometry here, and that decides the output names.
+    #: measured from its geometry here, which decides the output names, and the
+    #: eligibility floor is settled against the hexagon and pixel size.
     config: SensorConfig | None = None
 
 
-def _label_outputs(config: SensorConfig, hexagons: gpd.GeoDataFrame) -> SensorConfig:
+def _label_outputs(config: SensorConfig, area_km2: float) -> SensorConfig:
     """Settle the hexagon size the output names carry, against the real layer.
 
     The name of the layer is what the outputs are named after, so that they can
@@ -118,7 +121,7 @@ def _label_outputs(config: SensorConfig, hexagons: gpd.GeoDataFrame) -> SensorCo
     named some other way, and turns a name that disagrees with its contents into
     a warning rather than a mislabelled result.
     """
-    measured = hex_label(hex_area_km2(hexagons))
+    measured = hex_label(area_km2)
     if config.hex_label is None:
         log.info("Naming outputs %s, from the size of the hexagons", measured)
         return replace(config, hex_label=measured)
@@ -135,6 +138,46 @@ def _label_outputs(config: SensorConfig, hexagons: gpd.GeoDataFrame) -> SensorCo
     return config
 
 
+def _settle_floor(config: SensorConfig, area_km2: float, grid: Grid) -> SensorConfig:
+    """Fix the eligibility floor in pixels, for this grid and these hexagons.
+
+    Deferred to here because both halves of the sum are properties of the run
+    rather than of the sensor: the hexagon area comes off the layer that was
+    actually handed to it, the pixel area off the rasters. That is what lets one
+    sensor be swept across several hexagon sizes without the filter quietly
+    changing strictness with each one.
+    """
+    pixel_area = grid.resolution[0] * grid.resolution[1]
+    if config.min_max_kelp_count is not None:
+        log.info(
+            "Eligibility floor: %d pixels, pinned in the config; %.4g%% of a "
+            "%.3g km2 hexagon at %g m would be %d",
+            config.min_max_kelp_count,
+            100 * config.min_kelp_fraction,
+            area_km2,
+            grid.resolution[0],
+            config.kelp_count_floor(area_km2, pixel_area),
+        )
+        return config
+
+    if grid.crs is not None and grid.crs.is_geographic:
+        raise ValueError(
+            f"[{config.name}] the rasters are in {grid.crs}, whose pixels are "
+            f"measured in degrees, so the eligibility floor cannot be derived "
+            f"from them. Set min_max_kelp_count under [sensors.{config.name}]."
+        )
+
+    floor = config.kelp_count_floor(area_km2, pixel_area)
+    log.info(
+        "Eligibility floor: %d pixels, %.4g%% of the %.3g km2 hexagon at %g m",
+        floor,
+        100 * config.min_kelp_fraction,
+        area_km2,
+        grid.resolution[0],
+    )
+    return replace(config, min_max_kelp_count=floor)
+
+
 def run(config: SensorConfig, options: RunOptions | None = None) -> RunResult:
     """Run the full aggregation for one sensor."""
     options = options or RunOptions()
@@ -145,7 +188,8 @@ def run(config: SensorConfig, options: RunOptions | None = None) -> RunResult:
     log.info("=== %s ===", config.name)
 
     hexagons = read_hexagons(config.hex_path)
-    config = _label_outputs(config, hexagons)
+    area_km2 = hex_area_km2(hexagons)
+    config = _label_outputs(config, area_km2)
     zones = to_zones(hexagons)
 
     quarterly = rasters.list_rasters(config.quarterly_dir, config.file_pattern)
@@ -165,6 +209,7 @@ def run(config: SensorConfig, options: RunOptions | None = None) -> RunResult:
         grid.resolution[0],
         grid.crs,
     )
+    config = _settle_floor(config, area_km2, grid)
 
     mean_raster = _build_mean_composite(config, quarterly, grid, options)
     max_kelp = _max_kelp_count(

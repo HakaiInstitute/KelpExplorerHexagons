@@ -220,6 +220,52 @@ def test_two_hexagon_sizes_do_not_overwrite_each_other(
     assert all(path.exists() for path in first.outputs + second.outputs)
 
 
+def test_the_floor_is_derived_from_the_hexagon_and_pixel_size(
+    hex_path, tmp_path, landsat_dirs, caplog
+):
+    """With no count pinned, the run works one out for the grid it was given.
+
+    The fixture zones are 0.09 km2 of 30 m pixels - 100 of them - so 0.675% is
+    a single pixel, and only the zone that never showed kelp drops out. The
+    same layer at Planet's 3 m would ask for 68, which is the whole point.
+    """
+    quarterly, annual = landsat_dirs
+    config = build_config(
+        "landsat",
+        hex_path,
+        tmp_path,
+        quarterly_dir=str(quarterly),
+        annual_dir=str(annual),
+        min_max_kelp_count=None,
+    )
+    assert config.min_max_kelp_count is None
+
+    with caplog.at_level(logging.INFO):
+        result = run(config, OPTIONS)
+
+    assert result.config.min_max_kelp_count == 1
+    assert "0.675% of the 0.09 km2 hexagon at 30 m" in caplog.text
+    assert set(result.annual["GRID_ID"]) == {"A", "B", "C"}
+
+
+def test_a_pinned_floor_is_used_as_given(hex_path, tmp_path, landsat_dirs):
+    """75 of 100 pixels is a far stricter filter than the shared share here."""
+    quarterly, annual = landsat_dirs
+    result = run(
+        build_config(
+            "landsat",
+            hex_path,
+            tmp_path,
+            quarterly_dir=str(quarterly),
+            annual_dir=str(annual),
+            min_max_kelp_count=75,
+        ),
+        OPTIONS,
+    )
+    assert result.config.min_max_kelp_count == 75
+    assert set(result.annual["GRID_ID"]) == {"A", "B"}
+
+
 def test_landsat_reuses_intermediates(hex_path, tmp_path, landsat_dirs):
     """A second run must not rebuild composites, and must give the same answer."""
     quarterly, annual = landsat_dirs
@@ -284,6 +330,69 @@ def test_landsat_selects_the_classification_band(hex_path, tmp_path, base_percen
 
 
 @pytest.fixture
+def s2_dir(tmp_path, base_detections) -> Path:
+    """v5-style detection and observation rasters, one q3 composite per year.
+
+    Named like the real products (2024q3_BC_s2l2a_kelp_detections_cog.tif), and
+    BC-wide rather than tiled. In 2019 zone B was barely looked at, so it should
+    be screened out that year.
+    """
+    directory = tmp_path / "s2"
+    looks = np.full((SIZE, SIZE), 5, dtype=np.int16)
+
+    for year in (2018, 2019):
+        detections = base_detections.copy()
+        observations = looks.copy()
+        if year == 2019:
+            rows, cols = ZONE_SLICES["B"]
+            detections[rows.start : rows.start + 9, cols] = -9999
+            # One look is too few to ever reach three detections, so those
+            # pixels are missing data rather than "observed, no kelp".
+            observations[rows.start : rows.start + 9, cols] = 1
+        for kind, values in (
+            ("kelp_detections", detections),
+            ("observations", observations),
+        ):
+            write_raster(
+                directory / f"{year}q3_BC_s2l2a_{kind}_cog.tif",
+                values,
+                nodata=-9999.0,
+                dtype="int16",
+            )
+    return directory
+
+
+def test_s2_end_to_end(hex_path, tmp_path, s2_dir):
+    """The same route as Planet, at 10 m: presence is a detection threshold."""
+    config = build_config(
+        "s2",
+        hex_path,
+        tmp_path,
+        quarterly_dir=str(s2_dir),
+        annual_dir=str(s2_dir),
+    )
+    result = run(config, OPTIONS)
+
+    # Pixels detected at least three times in any year; zone B's 20 pixels seen
+    # twice do not count.
+    counts = dict(zip(result.max_kelp["GRID_ID"], result.max_kelp["maxKelpCount"]))
+    assert counts == {"A": 100, "B": 80, "C": 50, "D": 0}
+
+    assert pass_lookup(result.pass_fail) == {
+        ("A", 2018): 1,
+        ("A", 2019): 1,
+        ("B", 2018): 1,
+        ("B", 2019): 0,  # too few looks over zone B
+    }
+
+    # Presence is binary, and a 10 m pixel is 100 m2 of it.
+    areas = annual_lookup(result.annual)
+    assert areas[("A", 2018)] == pytest.approx(100 * 100)
+    assert areas[("B", 2018)] == pytest.approx(80 * 100)
+    assert areas[("B", 2019)] is None
+
+
+@pytest.fixture
 def fraction_dir(tmp_path, base_percent) -> Path:
     """Fractional rasters split into two regional tiles per year.
 
@@ -312,6 +421,11 @@ def fraction_dir(tmp_path, base_percent) -> Path:
 
 
 def s2_config(hex_path, tmp_path, fraction_dir):
+    """The v1/v2 layout: fractional cover averaged into a mean composite.
+
+    No sensor is shipped pointing at it any more, but it is a config away, and
+    it is the only cover of scaling float fractions into percent.
+    """
     return build_config(
         "s2",
         hex_path,
@@ -319,10 +433,12 @@ def s2_config(hex_path, tmp_path, fraction_dir):
         quarterly_dir=str(fraction_dir),
         annual_dir=str(fraction_dir),
         file_pattern="*fraction*",
+        presence_from_detections=False,
+        composite_scale=100.0,
     )
 
 
-def test_s2_end_to_end(hex_path, tmp_path, fraction_dir):
+def test_the_older_s2_fraction_layout_still_runs(hex_path, tmp_path, fraction_dir):
     config = s2_config(hex_path, tmp_path, fraction_dir)
     result = run(config, OPTIONS)
 
