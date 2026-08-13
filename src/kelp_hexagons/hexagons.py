@@ -1,6 +1,7 @@
 """Reading, indexing and writing the Kelp Explorer hexagon layers."""
 
 import logging
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -26,6 +27,12 @@ _DRIVERS = {
     ".fgb": "FlatGeobuf",
     ".shp": "ESRI Shapefile",
 }
+
+#: A shapefile's DBF header allows field names of at most this many characters.
+DBF_FIELD_LIMIT = 10
+
+#: A field name ending in a four-digit year, which is the part worth keeping.
+_TRAILING_YEAR = re.compile(r"(?P<stem>.*?)_?(?P<year>\d{4})$")
 
 
 @dataclass
@@ -119,6 +126,48 @@ def attach(
     return gpd.GeoDataFrame(joined, geometry=frame.geometry.name, crs=frame.crs)
 
 
+def _shorten_field(name: str, taken: set[str]) -> str:
+    """Fit one field name into :data:`DBF_FIELD_LIMIT` characters.
+
+    GDAL's own laundering truncates from the right, which is exactly wrong for
+    this layer: the annual columns differ only in their last four characters, so
+    ``nKelp_Sum_2016``..``nKelp_Sum_2024`` all collapse onto ``nKelp_Sum_`` and
+    come back as ``nKelp_Su_1``..``nKelp_Su_8`` - the years gone, and the year
+    each column *is* recoverable only from the column order. So a trailing year
+    is kept and the stem gives way instead.
+    """
+    if len(name) <= DBF_FIELD_LIMIT:
+        return name
+
+    year = _TRAILING_YEAR.fullmatch(name)
+    if year:
+        stem = year["stem"][: DBF_FIELD_LIMIT - len(year["year"]) - 1]
+        candidate = f"{stem}_{year['year']}"
+    else:
+        candidate = name[:DBF_FIELD_LIMIT]
+
+    # Two distinct fields can still land on the same name; number them apart.
+    short, suffix = candidate, 1
+    while short in taken:
+        tail = f"_{suffix}"
+        short = candidate[: DBF_FIELD_LIMIT - len(tail)] + tail
+        suffix += 1
+    return short
+
+
+def shapefile_fields(columns: list[str]) -> dict[str, str]:
+    """Map the columns that a shapefile cannot hold onto names that it can."""
+    taken = {name for name in columns if len(name) <= DBF_FIELD_LIMIT}
+    renamed = {}
+    for name in columns:
+        if len(name) <= DBF_FIELD_LIMIT:
+            continue
+        short = _shorten_field(name, taken)
+        taken.add(short)
+        renamed[name] = short
+    return renamed
+
+
 def write_hexagons(frame: gpd.GeoDataFrame, path: Path) -> Path:
     """Write a hexagon layer, choosing the driver from the file suffix."""
     path = Path(path)
@@ -135,6 +184,17 @@ def write_hexagons(frame: gpd.GeoDataFrame, path: Path) -> Path:
                 f"Unsupported output format {path.suffix!r}. "
                 f"Use one of: {sorted(_DRIVERS) + ['.parquet']}"
             )
+        if driver == "ESRI Shapefile":
+            renamed = shapefile_fields(list(frame.columns))
+            if renamed:
+                log.warning(
+                    "%s: shapefile field names are capped at %d characters, so "
+                    "%s. The other output formats keep the full names.",
+                    path.name,
+                    DBF_FIELD_LIMIT,
+                    ", ".join(f"{old} -> {new}" for old, new in renamed.items()),
+                )
+                frame = frame.rename(columns=renamed)
         frame.to_file(path, driver=driver, engine="pyogrio")
     log.info("Wrote %d hexagons to %s", len(frame), path)
     return path
