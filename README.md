@@ -139,11 +139,26 @@ a given year, and it is `maxKelpCount` that share is measured against. So the
 flag does not make a run cheaper — the composite (or the streamed equivalent) is
 built either way — it only widens what comes out.
 
-Read the extra hexagons with that in mind. A hexagon that never showed kelp has
-a `maxKelpCount` of zero, so there is nothing for its coverage to fall short of:
-its years pass trivially and report `0` m² of kelp. That is a statement about a
-hexagon with no kelp in it, not about a year that was confidently observed to be
-empty. The usual runs exist to keep exactly those rows out.
+Every hexagon means every hexagon: the outputs have one row per hexagon in the
+layer, in the CSVs and in the vector layer alike, whether or not the rasters ever
+reached it. Zonal statistics report nothing at all for a hexagon holding no valid
+pixel — outside the rasters' footprint, or nodata across the whole stack — so
+those hexagons are carried through as null rather than dropped. That is what
+makes two sensors comparable on one grid: the row counts match, and where they
+differ in coverage the difference shows up as nulls instead of missing rows.
+
+Read the extra hexagons with that in mind, because null and zero say different
+things:
+
+| `maxKelpCount` | Meaning | Annual area |
+|---|---|---|
+| `0` | The rasters covered it; it never showed kelp | `0` m² |
+| null | No raster ever saw it | null |
+
+A hexagon that never showed kelp has nothing for its coverage to fall short of,
+so its years pass trivially and report `0` m² of kelp. That is a statement about
+a hexagon with no kelp in it, not about a year that was confidently observed to
+be empty. The usual runs exist to keep exactly those rows out.
 
 `extract-band` is available if you want the two-band merged Landsat rasters
 materialised as single-band files, as the notebook did. It is not required — the

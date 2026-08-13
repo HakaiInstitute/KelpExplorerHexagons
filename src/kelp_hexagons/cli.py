@@ -69,10 +69,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--all-hexagons",
         action="store_true",
         help=(
-            "Summarise every hexagon instead of only those clearing the "
-            "min_max_kelp_count floor. maxKelpCount is still counted - the "
-            "coverage screening measures against it - but nothing is dropped "
-            "for falling short of it."
+            "Summarise every hexagon in the layer instead of only those "
+            "clearing the min_max_kelp_count floor. maxKelpCount is still "
+            "counted - the coverage screening measures against it - but nothing "
+            "is dropped, not for falling short of the floor and not for lying "
+            "outside the rasters; a hexagon no raster reached is reported null."
         ),
     )
     run_parser.add_argument(

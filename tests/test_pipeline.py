@@ -5,10 +5,12 @@ from pathlib import Path
 
 import geopandas as gpd
 import numpy as np
+import pandas as pd
 import polars as pl
 import pytest
 from affine import Affine
 from conftest import ORIGIN_X, ORIGIN_Y, RES, SIZE, ZONE_SLICES, write_raster
+from shapely.geometry import box
 
 from kelp_hexagons.config import load_config
 from kelp_hexagons.pipeline import RunOptions, run
@@ -266,16 +268,43 @@ def test_a_pinned_floor_is_used_as_given(hex_path, tmp_path, landsat_dirs):
     assert set(result.annual["GRID_ID"]) == {"A", "B"}
 
 
-def test_all_hexagons_keeps_the_whole_grid(hex_path, tmp_path, landsat_dirs):
-    """--all-hexagons summarises every hexagon, floor or no floor.
+@pytest.fixture
+def hex_path_with_unreached(hex_path, tmp_path) -> Path:
+    """The four-zone layer plus E, which lies east of the rasters entirely."""
+    frame = gpd.read_file(hex_path)
+    east = ORIGIN_X + (SIZE + 5) * RES
+    outside = gpd.GeoDataFrame(
+        {
+            "OBJECTID": [len(frame) + 1],
+            "GRID_ID": ["E"],
+            "geometry": [box(east, ORIGIN_Y - SIZE * RES, east + SIZE * RES, ORIGIN_Y)],
+        },
+        crs=frame.crs,
+    )
+    path = tmp_path / "hexagons_with_E.json"
+    wider = gpd.GeoDataFrame(
+        pd.concat([frame, outside], ignore_index=True), crs=frame.crs
+    )
+    wider.to_file(path, driver="GeoJSON", engine="pyogrio")
+    return path
+
+
+def test_all_hexagons_keeps_the_whole_grid(
+    hex_path_with_unreached, tmp_path, landsat_dirs
+):
+    """--all-hexagons summarises every hexagon, floor or no floor, data or none.
 
     C and D fall well short of the pinned 75 pixels - D never showed kelp at all
-    - and both are summarised anyway, D at zero area.
+    - and both are summarised anyway, D at zero area. E is the other way a
+    hexagon goes missing: zonal statistics emit no row for a zone holding no
+    valid pixel, so a hexagon outside the rasters reaches the outputs only if the
+    grid is reindexed. It has to stay distinguishable from D, which the rasters
+    did cover and which genuinely holds no kelp: D counts 0, E counts null.
     """
     quarterly, annual = landsat_dirs
     config = build_config(
         "landsat",
-        hex_path,
+        hex_path_with_unreached,
         tmp_path,
         quarterly_dir=str(quarterly),
         annual_dir=str(annual),
@@ -284,16 +313,30 @@ def test_all_hexagons_keeps_the_whole_grid(hex_path, tmp_path, landsat_dirs):
     result = run(config, RunOptions(block=8, chunk=8, workers=2, all_hexagons=True))
 
     assert set(result.annual["GRID_ID"]) == {"A", "B", "C", "D"}
-    assert set(result.hexagons["GRID_ID"]) == {"A", "B", "C", "D"}
+    assert set(result.hexagons["GRID_ID"]) == {"A", "B", "C", "D", "E"}
     areas = annual_lookup(result.annual)
     assert areas[("C", 2015)] == pytest.approx(20 * 50 * 9)
     assert areas[("D", 2015)] == pytest.approx(0.0)
 
     # The eligible-hexagons CSV becomes the whole grid, geometry included.
     counts = pl.read_csv(result.config.max_kelp_csv)
-    assert set(counts["GRID_ID"]) == {"A", "B", "C", "D"}
+    assert set(counts["GRID_ID"]) == {"A", "B", "C", "D", "E"}
+    by_zone = dict(zip(counts["GRID_ID"], counts["maxKelpCount"]))
+    assert by_zone["D"] == 0  # looked at, no kelp
+    assert by_zone["E"] is None  # never looked at
+
+    # Every output carries E, and says nothing about it rather than zero.
+    for path in (result.config.annual_csv, result.config.pass_fail_csv):
+        table = pl.read_csv(path)
+        assert set(table["GRID_ID"]) == {"A", "B", "C", "D", "E"}
+        row = table.filter(pl.col("GRID_ID") == "E").row(0, named=True)
+        assert all(value is None for name, value in row.items() if name != "GRID_ID")
+
     written = gpd.read_file(result.config.output_vector_path(".gpkg"))
-    assert set(written["GRID_ID"]) == {"A", "B", "C", "D"}
+    assert set(written["GRID_ID"]) == {"A", "B", "C", "D", "E"}
+    kelp_2015 = dict(zip(written["GRID_ID"], written["nKelp_Sum_2015"]))
+    assert kelp_2015["D"] == pytest.approx(0.0)
+    assert kelp_2015["E"] is None or np.isnan(kelp_2015["E"])
 
 
 def test_all_hexagons_needs_no_floor_at_all(hex_path, tmp_path, landsat_dirs, caplog):
