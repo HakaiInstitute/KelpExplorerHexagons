@@ -186,6 +186,13 @@ instead, and a name that disagrees with what the layer actually holds logs a
 warning rather than quietly mislabelling the result. Set `hex_label` under
 `[sensors.<name>]` to name the outputs yourself.
 
+**Shapefiles rename the columns.** `--format .shp` is available, but a DBF
+header allows field names of only 10 characters, so `nKelp_Sum_<year>` is
+written as `nKelp_<year>` and `maxKelpCount` as `maxKelpCou`. The rename is
+logged on every run. Left to GDAL the truncation happens from the right, which
+would drop the years and leave `nKelp_Sum_`, `nKelp_Su_1`, `nKelp_Su_2`... —
+identifiable only by column order. Any other format keeps the full names.
+
 **Units.** `nKelp_Sum_<year>` is kelp area in square metres: summed pixel cover
 multiplied by the sensor's area-per-unit-cover factor. For Planet the "cover" is
 binary, so the figure is the number of present pixels × 9 m².
