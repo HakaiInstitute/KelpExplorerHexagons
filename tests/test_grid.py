@@ -56,6 +56,70 @@ def test_single_raster_grid_is_unchanged(tmp_path):
         assert (grid.width, grid.height) == (src.width, src.height)
 
 
+def make_south_up(path, *, origin, shape=(10, 10), res=RES, value=1):
+    """A raster whose rows run north: positive ``e``, origin at its south edge.
+
+    The S2 SKeMa v5 products are written this way. ``values`` is given north-up
+    and flipped on the way in, so the same map coordinates hold the same data
+    as :func:`make` would have put there.
+    """
+    transform = Affine(res, 0.0, origin[0], 0.0, res, origin[1] - shape[0] * res)
+    return write_raster(
+        path,
+        np.full(shape, value, dtype=np.int16),
+        nodata=-128,
+        dtype="int16",
+        transform=transform,
+        crs=CRS.from_epsg(3005),
+    )
+
+
+def test_a_south_up_raster_keeps_its_extent(tmp_path):
+    """Its bounds come back inside out; taken at face value the grid collapses."""
+    path = make_south_up(tmp_path / "flipped.tif", origin=(ORIGIN_X, ORIGIN_Y))
+
+    grid = Grid.union([path])
+    assert (grid.width, grid.height) == (10, 10)
+    assert grid.bounds.left == pytest.approx(ORIGIN_X)
+    assert grid.bounds.top == pytest.approx(ORIGIN_Y)
+    assert grid.bounds.bottom == pytest.approx(ORIGIN_Y - 10 * RES)
+    # The analysis grid is north-up whichever way the sources are stored.
+    assert grid.transform.e == -RES
+
+
+def test_a_south_up_raster_unions_with_a_north_up_one(tmp_path):
+    """Mixed orientations still span both extents, in one north-up grid."""
+    north_up = make(tmp_path / "north_up.tif", origin=(ORIGIN_X, ORIGIN_Y))
+    south_up = make_south_up(
+        tmp_path / "south_up.tif", origin=(ORIGIN_X + 10 * RES, ORIGIN_Y)
+    )
+
+    for order in ([north_up, south_up], [south_up, north_up]):
+        grid = Grid.union(order)
+        assert (grid.width, grid.height) == (20, 10)
+        assert grid.bounds.left == pytest.approx(ORIGIN_X)
+        assert grid.bounds.right == pytest.approx(ORIGIN_X + 20 * RES)
+        assert grid.bounds.top == pytest.approx(ORIGIN_Y)
+
+
+def test_a_south_up_raster_is_read_the_right_way_up(tmp_path):
+    """The warper flips it into the analysis grid; the values must not move."""
+    values = np.arange(100, dtype=np.int16).reshape(10, 10)
+    transform = Affine(RES, 0.0, ORIGIN_X, 0.0, RES, ORIGIN_Y - 10 * RES)
+    path = write_raster(
+        tmp_path / "ramp.tif",
+        np.flipud(values),  # written bottom row first, as the file's row 0
+        nodata=-128,
+        dtype="int16",
+        transform=transform,
+        crs=CRS.from_epsg(3005),
+    )
+
+    composite = mean_composite([path], Grid.union([path]), tmp_path / "mean.tif")
+    with rasterio.open(composite) as src:
+        assert np.array_equal(src.read(1), values)
+
+
 def test_crs_mismatch_is_rejected(tmp_path):
     first = make(tmp_path / "bc.tif", origin=(ORIGIN_X, ORIGIN_Y))
     other = make(tmp_path / "utm.tif", origin=(500_000, 5_500_000), epsg=32609)
