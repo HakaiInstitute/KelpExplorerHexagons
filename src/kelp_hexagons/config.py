@@ -12,6 +12,8 @@ from math import ceil
 from pathlib import Path
 from typing import Any
 
+from kelp_hexagons.rasters import extract_year, extract_year_quarter, list_rasters
+
 # --- Analysis constants (values taken from the original ArcPy notebook) -----
 
 #: The eligibility floor - hexagons showing kelp in too little of their area are
@@ -89,6 +91,10 @@ class SensorDefaults:
     presence_from_detections: bool = False
     #: ``fnmatch`` pattern for those observation rasters; unused otherwise.
     observations_pattern: str | None = None
+    #: Count ``maxKelpCount`` as the pixels with a valid (clear) look in any
+    #: raster of the stack - the habitat the coverage screening is measured
+    #: against - rather than the pixels whose mean cover is above zero.
+    max_kelp_from_footprint: bool = False
 
 
 SENSOR_DEFAULTS: dict[str, SensorDefaults] = {
@@ -103,6 +109,9 @@ SENSOR_DEFAULTS: dict[str, SensorDefaults] = {
         quarterly_subdir="LSMerged_Quarterly",
         annual_subdir="Annual_Max",
         preferred_band="classification",
+        # The coverage rule compares clear pixels against maxKelpCount, so both
+        # count the same pixels: every pixel the time series ever saw clearly.
+        max_kelp_from_footprint=True,
     ),
     "s2": SensorDefaults(
         hex_file="BC_Hex_5km2_PotentialKelpArea.fgb",
@@ -174,6 +183,11 @@ class SensorConfig:
     observations_pattern: str | None = None
     min_detections: int = MIN_DETECTIONS
     min_observations: int = MIN_OBSERVATIONS
+    max_kelp_from_footprint: bool = False
+    #: Inclusive range of years read; rasters dated outside it are ignored
+    #: everywhere, including in ``maxKelpCount``. ``None`` leaves that end open.
+    first_year: int | None = None
+    last_year: int | None = None
     #: Hexagon size the output names carry, e.g. ``10km2Hex``. Read off
     #: ``hex_file`` where it follows the naming convention; ``None`` means the
     #: pipeline measures it from the layer instead. See :func:`hex_label`.
@@ -211,6 +225,40 @@ class SensorConfig:
     @property
     def annual_csv(self) -> Path:
         return self.output_dir / f"{self.output_stem}_annual_filtered.csv"
+
+    @property
+    def peak_quarter_csv(self) -> Path:
+        return self.output_dir / f"{self.output_stem}_annual_peak_quarter.csv"
+
+    @property
+    def peak_quarter_which_csv(self) -> Path:
+        return self.output_dir / f"{self.output_stem}_annual_peak_quarter_which.csv"
+
+    @property
+    def detected_count_csv(self) -> Path:
+        return self.output_dir / f"{self.output_stem}_annual_detected_count.csv"
+
+    @property
+    def quarterly_coverage_csv(self) -> Path:
+        return self.output_dir / f"{self.output_stem}_quarterly_coverage.csv"
+
+    def in_years(self, paths: list[Path]) -> list[Path]:
+        """``paths`` without the rasters dated outside ``first_year``..``last_year``."""
+        if self.first_year is None and self.last_year is None:
+            return paths
+        low = self.first_year if self.first_year is not None else -10_000
+        high = self.last_year if self.last_year is not None else 10_000
+        kept = []
+        for path in paths:
+            dated = extract_year_quarter(path.name)
+            year = dated[0] if dated else extract_year(path.name)
+            if year is None or low <= year <= high:
+                kept.append(path)
+        return kept
+
+    def list_rasters(self, directory: Path, pattern: str | None) -> list[Path]:
+        """GeoTIFFs in ``directory`` matching ``pattern``, within the year range."""
+        return self.in_years(list_rasters(directory, pattern))
 
     def output_vector_path(self, suffix: str) -> Path:
         return self.output_dir / f"{self.output_stem}{suffix}"
@@ -275,6 +323,10 @@ def hex_label_from_name(hex_path: Path | str) -> str | None:
     """
     match = _HEX_SIZE.search(Path(hex_path).stem)
     return hex_label(float(match.group(1))) if match else None
+
+
+def _optional_int(value: Any) -> int | None:
+    return None if value is None else int(value)
 
 
 def _resolve(base: Path, value: str | Path) -> Path:
@@ -442,6 +494,11 @@ def load_config(
         ),
         min_detections=int(pick("min_detections", MIN_DETECTIONS)),
         min_observations=int(pick("min_observations", MIN_OBSERVATIONS)),
+        max_kelp_from_footprint=bool(
+            pick("max_kelp_from_footprint", defaults.max_kelp_from_footprint)
+        ),
+        first_year=_optional_int(pick("first_year")),
+        last_year=_optional_int(pick("last_year")),
         min_max_kelp_count=(
             None if min_max_kelp_count is None else int(min_max_kelp_count)
         ),

@@ -249,6 +249,12 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
     print(f"composite scale   {config.composite_scale}")
     print(f"pixel scaling     {config.px_scaling_factor} m2 per unit cover")
     print(f"quarterly QA      {config.quarterly_pass_fail}")
+    if config.first_year is not None or config.last_year is not None:
+        print(
+            f"years             {config.first_year or '...'}-{config.last_year or '...'}"
+        )
+    if config.max_kelp_from_footprint:
+        print("maxKelpCount      pixels with a clear look in any raster")
     print(f"eligibility floor {_floor_summary(config)}")
 
     listings = [
@@ -268,7 +274,7 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
         if not directory.exists():
             print("  (directory does not exist)")
             continue
-        found = rasters.list_rasters(directory, pattern)
+        found = config.list_rasters(directory, pattern)
         if not found:
             print("  (none matched)")
         for path in found:
@@ -311,7 +317,7 @@ def _hexagon_and_pixel(config) -> tuple[float, float] | None:
     """Hexagon size in km2 and pixel size in metres, or ``None`` if unreadable."""
     try:
         area_km2 = hex_area_km2(read_hexagons(config.hex_path))
-        paths = rasters.list_rasters(config.quarterly_dir, config.file_pattern)
+        paths = config.list_rasters(config.quarterly_dir, config.file_pattern)
         if not paths:
             return None
         with rasterio.open(paths[0]) as src:
@@ -340,7 +346,7 @@ def _report_union_grid(config) -> None:
     """Report the combined analysis grid, and whether it can be written out."""
     if not config.quarterly_dir.exists():
         return
-    paths = rasters.list_rasters(config.quarterly_dir, config.file_pattern)
+    paths = config.list_rasters(config.quarterly_dir, config.file_pattern)
     if not paths:
         return
 

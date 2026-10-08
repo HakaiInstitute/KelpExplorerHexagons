@@ -10,18 +10,25 @@ import polars as pl
 from kelp_hexagons.config import GOOD_DATA_FRACTION, ZONE_FIELD
 
 
-def landsat_pass_fail(coverage: pl.DataFrame, max_kelp: pl.DataFrame) -> pl.DataFrame:
+def landsat_pass_fail(
+    coverage: pl.DataFrame,
+    max_kelp: pl.DataFrame,
+    quarters: pl.DataFrame | None = None,
+) -> pl.DataFrame:
     """Screen Landsat hexagon-years on quarterly observation coverage.
 
-    A hexagon-year fails when the July (Q3) quarter observed less than
-    :data:`GOOD_DATA_FRACTION` of the hexagon's ``maxKelpCount``, or when two or
-    more quarters fall below that bar (one quarter is enough when only a single
-    quarter was observed at all).
+    A quarter passes when it observed at least :data:`GOOD_DATA_FRACTION` of
+    the hexagon's ``maxKelpCount``. A hexagon-year fails when the July (Q3)
+    quarter fails, or when two or more quarters fail - one is enough when the
+    data hold only a single quarter for that year. This is the Bell et al.
+    (2023) rule.
 
-    Quarters in which a hexagon saw no valid pixel at all produce no row and are
-    not counted - ArcGIS ``ZonalStatisticsAsTable`` emits no record for a zone
-    that is entirely nodata, and the original notebook's ``available_quarters``
-    bookkeeping reduces to exactly this rule.
+    A hexagon that saw no valid pixel in a quarter has no row in ``coverage``
+    (zonal statistics, like ArcGIS ``ZonalStatisticsAsTable``, report nothing
+    for a zone that is entirely nodata). It counts here as 0 pixels observed,
+    so that quarter fails. The original notebook skipped such quarters instead,
+    which let a hexagon with no July imagery at all pass a year that one with
+    half a clear July would fail.
 
     Parameters
     ----------
@@ -30,32 +37,28 @@ def landsat_pass_fail(coverage: pl.DataFrame, max_kelp: pl.DataFrame) -> pl.Data
         valid pixels seen in that hexagon-quarter.
     max_kelp:
         Columns ``GRID_ID``, ``maxKelpCount`` - already filtered to eligible
-        hexagons.
+        hexagons. Hexagons whose count is null are not screened.
+    quarters:
+        Columns ``year``, ``quarter`` - every quarter the data hold, which is
+        what a hexagon missing from ``coverage`` is measured against. Defaults
+        to the quarters appearing anywhere in ``coverage``.
 
     Returns
     -------
     Columns ``GRID_ID``, ``year``, ``passed`` (1 = usable, 0 = screened out).
     """
-    if coverage.is_empty():
+    by_quarter = quarter_pass_fail(coverage, max_kelp, quarters)
+    if by_quarter.is_empty():
         return _empty_pass_fail()
 
-    below = (
-        coverage.join(max_kelp, on=ZONE_FIELD, how="inner")
-        .with_columns(
-            (pl.col("observed") < pl.col("maxKelpCount") * GOOD_DATA_FRACTION).alias(
-                "below"
-            )
-        )
-        .group_by([ZONE_FIELD, "year"])
-        .agg(
-            pl.len().alias("n_quarters"),
-            pl.col("below").sum().alias("n_below"),
-            pl.col("below")
-            .filter(pl.col("quarter") == "Q3")
-            .max()
-            .fill_null(False)
-            .alias("july_fail"),
-        )
+    below = by_quarter.group_by([ZONE_FIELD, "year"]).agg(
+        pl.len().alias("n_quarters"),
+        (~pl.col("quarter_passed")).sum().alias("n_below"),
+        (~pl.col("quarter_passed"))
+        .filter(pl.col("quarter") == "Q3")
+        .max()
+        .fill_null(False)
+        .alias("july_fail"),
     )
 
     multiple_fail = (
@@ -69,6 +72,43 @@ def landsat_pass_fail(coverage: pl.DataFrame, max_kelp: pl.DataFrame) -> pl.Data
         )
         .select(ZONE_FIELD, "year", "passed")
         .sort([ZONE_FIELD, "year"])
+    )
+
+
+def quarter_pass_fail(
+    coverage: pl.DataFrame,
+    max_kelp: pl.DataFrame,
+    quarters: pl.DataFrame | None = None,
+) -> pl.DataFrame:
+    """Every eligible hexagon against every quarter, and whether it passed.
+
+    The per-quarter half of :func:`landsat_pass_fail`, with the same treatment
+    of hexagons missing from ``coverage``: 0 pixels observed. Any other columns
+    of ``coverage`` are carried through, null where the hexagon had no row.
+
+    Returns ``coverage``'s columns plus ``maxKelpCount`` and ``quarter_passed``.
+    """
+    if quarters is None:
+        quarters = coverage.select("year", "quarter").unique()
+    hexagons = max_kelp.filter(pl.col("maxKelpCount").is_not_null()).select(
+        ZONE_FIELD, "maxKelpCount"
+    )
+    if quarters.is_empty() or hexagons.is_empty():
+        return coverage.with_columns(
+            pl.lit(None, dtype=pl.Int64).alias("maxKelpCount"),
+            pl.lit(None, dtype=pl.Boolean).alias("quarter_passed"),
+        ).clear()
+
+    return (
+        hexagons.join(quarters.select("year", "quarter").unique(), how="cross")
+        .join(coverage, on=[ZONE_FIELD, "year", "quarter"], how="left")
+        .with_columns(pl.col("observed").fill_null(0))
+        .with_columns(
+            (pl.col("observed") >= pl.col("maxKelpCount") * GOOD_DATA_FRACTION).alias(
+                "quarter_passed"
+            )
+        )
+        .sort([ZONE_FIELD, "year", "quarter"])
     )
 
 

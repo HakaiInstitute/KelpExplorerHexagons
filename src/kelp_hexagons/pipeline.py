@@ -15,6 +15,14 @@ Pipeline
 5. Sum the annual rasters per hexagon, scale to square metres, null out failures.
 6. Write the CSVs and the joined hexagon layer.
 
+Landsat counts ``maxKelpCount`` differently in step 2: as the pixels with a
+clear look in at least one quarter of the time series, which is the habitat the
+quarterly coverage in step 4 is measured against. Its annual figure in step 5 is
+detection-scaled ("proxy") area - each pixel's highest quarterly percent cover
+that year, times 9 m2 - and two more are written beside it: the proxy area of
+the best quarter that passed screening, and the unscaled count of pixels with
+any detection that year, times the pixel's area.
+
 Planet takes a different route through steps 1, 2 and 5. Its rasters are integer
 detection counts, so kelp presence is a threshold rather than a composite: a
 pixel holds kelp in a given year when it was detected at least
@@ -48,13 +56,23 @@ from kelp_hexagons.hexagons import (
     to_zones,
     write_hexagons,
 )
-from kelp_hexagons.passfail import annual_coverage_pass_fail, landsat_pass_fail
+from kelp_hexagons.passfail import (
+    annual_coverage_pass_fail,
+    landsat_pass_fail,
+    quarter_pass_fail,
+)
 from kelp_hexagons.rasters import RasterRef
 
 log = logging.getLogger(__name__)
 
 #: Prefix used for the per-year kelp area columns, as in the original workflow.
 ANNUAL_COLUMN_PREFIX = "nKelp_Sum_"
+
+#: Prefixes of Landsat's extra per-year columns: the proxy area of the best
+#: passing quarter, which quarter that was, and the unscaled detected area.
+PEAK_COLUMN_PREFIX = "nKelp_Peak_"
+PEAK_WHICH_COLUMN_PREFIX = "peakQ_"
+DETECTED_COLUMN_PREFIX = "nKelp_Count_"
 
 #: Name given to derived Landsat annual-maximum rasters.
 ANNUAL_MAX_TEMPLATE = "BritishColumbia_LSmerged_{year}_annual.tif"
@@ -112,6 +130,14 @@ class RunResult:
     annual: pl.DataFrame
     hexagons: gpd.GeoDataFrame
     outputs: list[Path] = field(default_factory=list)
+    #: Landsat only: per hexagon-year, the proxy area of the best quarter that
+    #: passed screening (``kelp_area_m2``) and which quarter it was (``quarter``).
+    peak_quarter: pl.DataFrame | None = None
+    #: Landsat only: per hexagon-year, pixels with any detection that year
+    #: times the pixel's area (``kelp_area_m2``), the original unscaled figure.
+    detected: pl.DataFrame | None = None
+    #: Landsat only: per hexagon-quarter coverage, kelp sum and verdict.
+    quarterly: pl.DataFrame | None = None
     #: The config as the run actually used it. Worth reading back rather than
     #: reusing your own: a layer whose name carries no hexagon size gets one
     #: measured from its geometry here, which decides the output names, and the
@@ -263,7 +289,7 @@ def run(config: SensorConfig, options: RunOptions | None = None) -> RunResult:
     config = _label_outputs(config, area_km2)
     zones = to_zones(hexagons)
 
-    quarterly = rasters.list_rasters(config.quarterly_dir, config.file_pattern)
+    quarterly = config.list_rasters(config.quarterly_dir, config.file_pattern)
     if not quarterly:
         raise FileNotFoundError(
             f"No rasters matching {config.file_pattern or '*.tif'} in "
@@ -290,10 +316,13 @@ def run(config: SensorConfig, options: RunOptions | None = None) -> RunResult:
     eligible = _eligible_hexagons(config, zones, max_kelp, options)
 
     annual_refs = _annual_rasters(config, quarterly, options)
+    by_quarter = None
     if config.presence_from_detections:
         pass_fail = _observation_screening(config, zones, eligible, options)
     elif config.quarterly_pass_fail:
-        pass_fail = _landsat_screening(config, quarterly, zones, eligible, options)
+        pass_fail, by_quarter = _landsat_screening(
+            config, quarterly, zones, eligible, options
+        )
     else:
         pass_fail = None  # derived together with the annual sums below
 
@@ -301,7 +330,17 @@ def run(config: SensorConfig, options: RunOptions | None = None) -> RunResult:
         config, annual_refs, zones, eligible, pass_fail, options
     )
 
+    peak = detected = None
+    if by_quarter is not None:
+        peak = _peak_quarter(config, by_quarter, pass_fail)
+        pixel_area = grid.resolution[0] * grid.resolution[1]
+        detected = _detected_area(
+            config, annual_refs, zones, eligible, pass_fail, pixel_area, options
+        )
+
     outputs = _write_outputs(config, hexagons, eligible, pass_fail, annual, options)
+    if by_quarter is not None and peak is not None and detected is not None:
+        outputs += _write_landsat_extras(config, eligible, by_quarter, peak, detected)
 
     log.info(
         "Finished %s in %.1f s; wrote %s",
@@ -317,6 +356,9 @@ def run(config: SensorConfig, options: RunOptions | None = None) -> RunResult:
         hexagons=hexagons,
         outputs=outputs,
         config=config,
+        peak_quarter=peak,
+        detected=detected,
+        quarterly=by_quarter,
     )
 
 
@@ -425,13 +467,18 @@ def _max_kelp_count(
     zones: Zones,
     options: RunOptions,
 ) -> pl.DataFrame:
-    """Pixels per hexagon that ever showed kelp.
+    """Pixels per hexagon that ever showed kelp - or, for Landsat, ever could.
 
     For Planet that means pixels whose detection count reached the threshold in
     at least one year. For the other sensors it comes off the mean composite,
     read from disk when one was written and otherwise averaged from the source
     stack on the fly; both of those routes produce the same counts.
+
+    With ``max_kelp_from_footprint`` (Landsat) it counts every pixel the mean
+    composite holds a value for - those with a clear look in at least one
+    raster - rather than those whose mean is above zero.
     """
+    count_fn = zonal.observed if config.max_kelp_from_footprint else zonal.positive
     if options.reuse_max_kelp_count:
         if "maxKelpCount" not in hexagons.columns:
             raise KeyError(
@@ -468,7 +515,7 @@ def _max_kelp_count(
         stats = zonal.zonal_stats(
             mean_raster,
             zones,
-            value_fn=zonal.positive,
+            value_fn=count_fn,
             block=options.block,
             batch=options.batch,
             workers=options.workers,
@@ -479,7 +526,7 @@ def _max_kelp_count(
             zones,
             grid,
             scale=config.composite_scale,
-            value_fn=zonal.positive,
+            value_fn=count_fn,
             force_nodata=config.force_nodata,
             preferred_band=config.preferred_band,
             block=options.block,
@@ -499,7 +546,7 @@ def _annual_rasters(
     if config.derive_annual_max:
         _build_annual_maxima(config, quarterly, options)
 
-    found = rasters.list_rasters(config.annual_dir, config.annual_pattern)
+    found = config.list_rasters(config.annual_dir, config.annual_pattern)
     if not found:
         raise FileNotFoundError(
             f"No annual rasters matching {config.annual_pattern or '*.tif'} in "
@@ -558,11 +605,16 @@ def _landsat_screening(
     zones: Zones,
     eligible: pl.DataFrame,
     options: RunOptions,
-) -> pl.DataFrame:
+) -> tuple[pl.DataFrame, pl.DataFrame]:
     """Pass/fail from per-quarter observation coverage.
 
-    Counts pixels with a real observation (value >= 0), which is what the
-    notebook's intermediate "good data" mask rasters encoded.
+    One zonal pass per quarter gives both halves of what is needed: the count
+    of pixels with a clear look (coverage), and the sum of their percent cover
+    (that quarter's kelp, for the peak-quarter figure).
+
+    Returns the hexagon-year verdicts and the per hexagon-quarter table behind
+    them - every eligible hexagon against every quarter in the data, with
+    ``observed``, ``kelp`` (null where nothing was seen) and ``quarter_passed``.
     """
     refs = rasters.label_by_quarter(quarterly)
     if not refs:
@@ -577,7 +629,6 @@ def _landsat_screening(
         stats = zonal.zonal_stats(
             ref.path,
             zones,
-            value_fn=zonal.observed,
             force_nodata=config.force_nodata,
             preferred_band=config.preferred_band,
             block=options.block,
@@ -589,12 +640,107 @@ def _landsat_screening(
                 pl.col(ZONE_FIELD),
                 pl.lit(ref.year, dtype=pl.Int64).alias("year"),
                 pl.lit(ref.quarter, dtype=pl.String).alias("quarter"),
-                pl.col("sum").alias("observed"),
+                pl.col("count").alias("observed"),
+                pl.col("sum").alias("kelp"),
             )
         )
 
-    coverage = pl.concat(frames) if frames else pl.DataFrame()
-    return landsat_pass_fail(coverage, eligible)
+    coverage = pl.concat(frames)
+    quarters = pl.DataFrame(
+        {"year": [ref.year for ref in refs], "quarter": [ref.quarter for ref in refs]},
+        schema={"year": pl.Int64, "quarter": pl.String},
+    )
+    by_quarter = quarter_pass_fail(coverage, eligible, quarters)
+    return landsat_pass_fail(coverage, eligible, quarters), by_quarter
+
+
+def _peak_quarter(
+    config: SensorConfig, by_quarter: pl.DataFrame, pass_fail: pl.DataFrame
+) -> pl.DataFrame:
+    """Proxy area of each hexagon-year's best quarter that passed screening.
+
+    Null where the year failed, or where no quarter passed. Ties go to the
+    earlier quarter.
+    """
+    best = (
+        by_quarter.filter(pl.col("quarter_passed") & (pl.col("observed") > 0))
+        .sort(
+            [ZONE_FIELD, "year", "kelp", "quarter"],
+            descending=[False, False, True, False],
+        )
+        .group_by([ZONE_FIELD, "year"], maintain_order=True)
+        .first()
+        .select(
+            ZONE_FIELD,
+            "year",
+            "quarter",
+            (pl.col("kelp") * config.px_scaling_factor).alias("kelp_area_m2"),
+        )
+    )
+    passed = pl.col("passed") == 1
+    return (
+        pass_fail.join(best, on=[ZONE_FIELD, "year"], how="left")
+        .select(
+            ZONE_FIELD,
+            "year",
+            pl.when(passed).then(pl.col("kelp_area_m2")).alias("kelp_area_m2"),
+            pl.when(passed).then(pl.col("quarter")).alias("quarter"),
+        )
+        .sort([ZONE_FIELD, "year"])
+    )
+
+
+def _detected_area(
+    config: SensorConfig,
+    annual_refs: list[RasterRef],
+    zones: Zones,
+    eligible: pl.DataFrame,
+    pass_fail: pl.DataFrame,
+    pixel_area: float,
+    options: RunOptions,
+) -> pl.DataFrame:
+    """Unscaled annual area: pixels with any detection, each a whole pixel.
+
+    The figure earlier Kelp Explorer releases reported, kept for comparison with
+    them. Null where the year failed screening.
+    """
+    frames = []
+    for index, ref in enumerate(annual_refs, start=1):
+        log.info("[%d/%d] detected count %s", index, len(annual_refs), ref.path.name)
+        stats = zonal.zonal_stats(
+            ref.path,
+            zones,
+            value_fn=zonal.positive,
+            # Derived annual maxima carry their own int16 nodata; see _annual_sums.
+            force_nodata=None if config.derive_annual_max else config.force_nodata,
+            preferred_band=config.preferred_band,
+            block=options.block,
+            batch=options.batch,
+            workers=options.workers,
+        )
+        frames.append(
+            stats.select(
+                pl.col(ZONE_FIELD),
+                pl.lit(ref.year, dtype=pl.Int64).alias("year"),
+                pl.col("sum").alias("detected"),
+            )
+        )
+
+    return (
+        pl.concat(frames)
+        .join(eligible.select(ZONE_FIELD), on=ZONE_FIELD, how="inner")
+        .group_by([ZONE_FIELD, "year"])
+        .agg(pl.col("detected").sum())
+        .join(pass_fail, on=[ZONE_FIELD, "year"], how="left")
+        .select(
+            ZONE_FIELD,
+            "year",
+            pl.when(pl.col("passed") == 1)
+            .then(pl.col("detected") * pixel_area)
+            .alias("kelp_area_m2"),
+        )
+        .sort([ZONE_FIELD, "year"])
+    )
 
 
 def _observation_screening(
@@ -618,7 +764,7 @@ def _observation_screening(
             f"[{config.name}] presence_from_detections is set but observations_dir "
             f"is not configured."
         )
-    paths = rasters.list_rasters(directory, config.observations_pattern)
+    paths = config.list_rasters(directory, config.observations_pattern)
     if not paths:
         raise FileNotFoundError(
             f"No observation rasters matching "
@@ -805,3 +951,33 @@ def _write_outputs(
     if total:
         log.info("Pass rate: %d/%d (%.1f%%)", passed, total, 100 * passed / total)
     return outputs
+
+
+def _write_landsat_extras(
+    config: SensorConfig,
+    eligible: pl.DataFrame,
+    by_quarter: pl.DataFrame,
+    peak: pl.DataFrame,
+    detected: pl.DataFrame,
+) -> list[Path]:
+    """Peak-quarter and unscaled annual areas, and the quarterly coverage behind them."""
+    summarised = eligible.select(ZONE_FIELD)
+    tables = [
+        (config.peak_quarter_csv, peak, "kelp_area_m2", PEAK_COLUMN_PREFIX),
+        (config.peak_quarter_which_csv, peak, "quarter", PEAK_WHICH_COLUMN_PREFIX),
+        (config.detected_count_csv, detected, "kelp_area_m2", DETECTED_COLUMN_PREFIX),
+    ]
+    for path, table, values, prefix in tables:
+        wide = _pivot_years(table, values, prefix)
+        summarised.join(wide, on=ZONE_FIELD, how="left").write_csv(path)
+
+    by_quarter.select(
+        ZONE_FIELD,
+        "year",
+        "quarter",
+        pl.col("observed").cast(pl.Int64).alias("clear_pixels"),
+        (100 * pl.col("observed") / pl.col("maxKelpCount")).round(1).alias("pct_clear"),
+        pl.col("quarter_passed").cast(pl.Int8).alias("quarter_pass"),
+        (pl.col("kelp") * config.px_scaling_factor).alias("proxy_m2"),
+    ).write_csv(config.quarterly_coverage_csv)
+    return [path for path, *_ in tables] + [config.quarterly_coverage_csv]

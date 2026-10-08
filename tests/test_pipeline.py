@@ -50,7 +50,25 @@ def pass_lookup(frame: pl.DataFrame) -> dict[tuple[str, int], int]:
 
 
 @pytest.fixture
-def landsat_dirs(tmp_path, base_percent) -> tuple[Path, Path]:
+def landsat_percent(base_percent) -> np.ndarray:
+    """Percent cover as the Landsat product ships it: nodata off the habitat.
+
+    Landsat's maxKelpCount is the habitat footprint - pixels with a clear look
+    in any quarter - so each zone's count is the pixels not left as -128:
+
+    A: 100 habitat pixels, all kelp at 50%      -> eligible
+    B:  80 habitat pixels, all kelp at 10%      -> eligible
+    C:  50 habitat pixels, all kelp at 20%      -> below the 75 pixel cutoff
+    D:  40 habitat pixels, never any kelp       -> below the cutoff
+    """
+    values = np.where(base_percent > 0, base_percent, -128).astype(np.float32)
+    rows, cols = ZONE_SLICES["D"]
+    values[rows.start : rows.start + 4, cols] = 0
+    return values
+
+
+@pytest.fixture
+def landsat_dirs(tmp_path, landsat_percent) -> tuple[Path, Path]:
     """Two years of quarterly rasters; July 2016 is clouded out over zone A."""
     quarterly = tmp_path / "quarterly"
     annual = tmp_path / "annual"
@@ -58,7 +76,7 @@ def landsat_dirs(tmp_path, base_percent) -> tuple[Path, Path]:
 
     for year in (2015, 2016):
         for month in (1, 4, 7, 10):
-            values = base_percent.copy()
+            values = landsat_percent.copy()
             if (year, month) == (2016, 7):
                 rows, cols = ZONE_SLICES["A"]
                 values[rows.start : rows.start + 9, cols] = -128  # 90 of 100 pixels
@@ -82,9 +100,9 @@ def test_landsat_end_to_end(hex_path, tmp_path, landsat_dirs):
     )
     result = run(config, OPTIONS)
 
-    # maxKelpCount = pixels whose mean composite exceeds zero.
+    # maxKelpCount = pixels with a clear look in any quarter.
     counts = dict(zip(result.max_kelp["GRID_ID"], result.max_kelp["maxKelpCount"]))
-    assert counts == {"A": 100, "B": 80, "C": 50, "D": 0}
+    assert counts == {"A": 100, "B": 80, "C": 50, "D": 40}
 
     # Only A and B clear the 75-pixel cutoff.
     assert set(result.annual["GRID_ID"]) == {"A", "B"}
@@ -165,6 +183,10 @@ def test_outputs_are_named_for_the_measured_hexagon_size(
         "Landsat_Kelp_0.09km2Hex_annual_filtered.csv",
         "Landsat_Kelp_0.09km2Hex_max_kelp_count.csv",
         "Landsat_Kelp_0.09km2Hex_yearly_pass_fail.csv",
+        "Landsat_Kelp_0.09km2Hex_annual_peak_quarter.csv",
+        "Landsat_Kelp_0.09km2Hex_annual_peak_quarter_which.csv",
+        "Landsat_Kelp_0.09km2Hex_annual_detected_count.csv",
+        "Landsat_Kelp_0.09km2Hex_quarterly_coverage.csv",
     }
     assert all(path.exists() for path in result.outputs)
 
@@ -228,8 +250,9 @@ def test_the_floor_is_derived_from_the_hexagon_and_pixel_size(
     """With no count pinned, the run works one out for the grid it was given.
 
     The fixture zones are 0.09 km2 of 30 m pixels - 100 of them - so 0.675% is
-    a single pixel, and only the zone that never showed kelp drops out. The
-    same layer at Planet's 3 m would ask for 68, which is the whole point.
+    a single pixel, and every zone with any habitat at all stays in, D among
+    them though it never showed kelp. The same layer at Planet's 3 m would ask
+    for 68, which is the whole point.
     """
     quarterly, annual = landsat_dirs
     config = build_config(
@@ -247,7 +270,7 @@ def test_the_floor_is_derived_from_the_hexagon_and_pixel_size(
 
     assert result.config.min_max_kelp_count == 1
     assert "0.675% of the 0.09 km2 hexagon at 30 m" in caplog.text
-    assert set(result.annual["GRID_ID"]) == {"A", "B", "C"}
+    assert set(result.annual["GRID_ID"]) == {"A", "B", "C", "D"}
 
 
 def test_a_pinned_floor_is_used_as_given(hex_path, tmp_path, landsat_dirs):
@@ -299,7 +322,8 @@ def test_all_hexagons_keeps_the_whole_grid(
     hexagon goes missing: zonal statistics emit no row for a zone holding no
     valid pixel, so a hexagon outside the rasters reaches the outputs only if the
     grid is reindexed. It has to stay distinguishable from D, which the rasters
-    did cover and which genuinely holds no kelp: D counts 0, E counts null.
+    did cover and which genuinely holds no kelp: D counts its 40 habitat
+    pixels, E counts null.
     """
     quarterly, annual = landsat_dirs
     config = build_config(
@@ -322,7 +346,7 @@ def test_all_hexagons_keeps_the_whole_grid(
     counts = pl.read_csv(result.config.max_kelp_csv)
     assert set(counts["GRID_ID"]) == {"A", "B", "C", "D", "E"}
     by_zone = dict(zip(counts["GRID_ID"], counts["maxKelpCount"]))
-    assert by_zone["D"] == 0  # looked at, no kelp
+    assert by_zone["D"] == 40  # looked at, no kelp
     assert by_zone["E"] is None  # never looked at
 
     # Every output carries E, and says nothing about it rather than zero.
@@ -358,6 +382,144 @@ def test_all_hexagons_needs_no_floor_at_all(hex_path, tmp_path, landsat_dirs, ca
     assert set(result.annual["GRID_ID"]) == {"A", "B", "C", "D"}
 
 
+def write_landsat_year(directory: Path, year: int, quarters: dict[int, np.ndarray]):
+    for month, values in quarters.items():
+        write_raster(
+            directory / f"BritishColumbia_LSmerged_{year}-{month:02d}-01.tif",
+            values,
+            nodata=-128,
+            dtype="int16",
+        )
+
+
+def test_landsat_peak_quarter_and_detected_count(hex_path, tmp_path, landsat_percent):
+    """The three annual figures, from one year whose quarters all differ.
+
+    Over A the cover rises from 50% to 80% in Q2, settles to 60% in Q3, and
+    peaks at 90% in Q4 - but Q4 saw only 70 of A's 100 pixels, so it fails
+    coverage. One failed quarter that is not July leaves the year passing.
+    """
+    a_rows, a_cols = ZONE_SLICES["A"]
+    b_rows, b_cols = ZONE_SLICES["B"]
+    quarters = {}
+    for month, a_cover, b_cover in (
+        (1, 50, 10),
+        (4, 80, 10),
+        (7, 60, 30),
+        (10, 90, 10),
+    ):
+        values = landsat_percent.copy()
+        values[a_rows, a_cols] = a_cover
+        values[b_rows.start : b_rows.start + 8, b_cols] = b_cover
+        if month == 10:
+            values[a_rows.start : a_rows.start + 3, a_cols] = -128
+        quarters[month] = values
+    write_landsat_year(tmp_path / "quarterly", 2015, quarters)
+
+    result = run(
+        build_config(
+            "landsat",
+            hex_path,
+            tmp_path,
+            quarterly_dir=str(tmp_path / "quarterly"),
+            annual_dir=str(tmp_path / "annual"),
+        ),
+        OPTIONS,
+    )
+    assert pass_lookup(result.pass_fail) == {("A", 2015): 1, ("B", 2015): 1}
+
+    # Max extent takes every clear look, the failed Q4 included: 70 pixels at
+    # 90% and the 30 it missed at their Q2 best of 80%.
+    areas = annual_lookup(result.annual)
+    assert areas[("A", 2015)] == pytest.approx((70 * 90 + 30 * 80) * 9)
+    assert areas[("B", 2015)] == pytest.approx(80 * 30 * 9)
+
+    # Peak quarter takes only quarters that passed, so Q2 for A, not Q4.
+    assert result.peak_quarter is not None
+    peak = {
+        (row["GRID_ID"], row["year"]): (row["kelp_area_m2"], row["quarter"])
+        for row in result.peak_quarter.to_dicts()
+    }
+    assert peak[("A", 2015)] == (pytest.approx(100 * 80 * 9), "Q2")
+    assert peak[("B", 2015)] == (pytest.approx(80 * 30 * 9), "Q3")
+
+    # Unscaled: every pixel with any detection is a whole 900 m2 pixel.
+    assert result.detected is not None
+    detected = annual_lookup(result.detected)
+    assert detected[("A", 2015)] == pytest.approx(100 * 900)
+    assert detected[("B", 2015)] == pytest.approx(80 * 900)
+
+    config = result.config
+    assert pl.read_csv(config.peak_quarter_csv).columns == [
+        "GRID_ID",
+        "nKelp_Peak_2015",
+    ]
+    assert pl.read_csv(config.peak_quarter_which_csv)["peakQ_2015"].to_list() == [
+        "Q2",
+        "Q3",
+    ]
+    coverage = pl.read_csv(config.quarterly_coverage_csv)
+    a_q4 = coverage.filter((pl.col("GRID_ID") == "A") & (pl.col("quarter") == "Q4"))
+    assert a_q4.row(0, named=True)["clear_pixels"] == 70
+    assert a_q4.row(0, named=True)["quarter_pass"] == 0
+
+
+def test_a_hexagon_with_no_clear_july_fails(hex_path, tmp_path, landsat_percent):
+    """No clear pixel at all is the cloudiest a quarter can be, not a skipped one.
+
+    Zonal statistics report nothing for A in a July that is nodata across the
+    whole hexagon. The original notebook took that as a quarter it had nothing
+    to say about, and passed the year.
+    """
+    a_rows, a_cols = ZONE_SLICES["A"]
+    clouded = landsat_percent.copy()
+    clouded[a_rows, a_cols] = -128
+    write_landsat_year(
+        tmp_path / "quarterly",
+        2015,
+        {1: landsat_percent, 4: landsat_percent, 7: clouded, 10: landsat_percent},
+    )
+
+    result = run(
+        build_config(
+            "landsat",
+            hex_path,
+            tmp_path,
+            quarterly_dir=str(tmp_path / "quarterly"),
+            annual_dir=str(tmp_path / "annual"),
+        ),
+        OPTIONS,
+    )
+    assert pass_lookup(result.pass_fail) == {("A", 2015): 0, ("B", 2015): 1}
+    assert annual_lookup(result.annual)[("A", 2015)] is None
+
+
+def test_first_year_leaves_earlier_rasters_out_entirely(
+    hex_path, tmp_path, landsat_dirs
+):
+    """Years before first_year are not summarised, and do not count as habitat."""
+    quarterly, annual = landsat_dirs
+    # A 2014 quarter showing habitat over all of C, which would lift it over 75.
+    everywhere = np.zeros((SIZE, SIZE), dtype=np.float32)
+    write_landsat_year(quarterly, 2014, {10: everywhere})
+
+    result = run(
+        build_config(
+            "landsat",
+            hex_path,
+            tmp_path,
+            quarterly_dir=str(quarterly),
+            annual_dir=str(annual),
+            first_year=2015,
+        ),
+        OPTIONS,
+    )
+    counts = dict(zip(result.max_kelp["GRID_ID"], result.max_kelp["maxKelpCount"]))
+    assert counts["C"] == 50
+    assert set(result.annual["year"]) == {2015, 2016}
+    assert not (annual / "BritishColumbia_LSmerged_2014_annual.tif").exists()
+
+
 def test_landsat_reuses_intermediates(hex_path, tmp_path, landsat_dirs):
     """A second run must not rebuild composites, and must give the same answer."""
     quarterly, annual = landsat_dirs
@@ -376,7 +538,7 @@ def test_landsat_reuses_intermediates(hex_path, tmp_path, landsat_dirs):
     assert annual_lookup(first.annual) == annual_lookup(second.annual)
 
 
-def test_landsat_selects_the_classification_band(hex_path, tmp_path, base_percent):
+def test_landsat_selects_the_classification_band(hex_path, tmp_path, landsat_percent):
     """Two-band merged rasters must be read through their classification band."""
     import rasterio
     from rasterio.crs import CRS
@@ -400,7 +562,7 @@ def test_landsat_selects_the_classification_band(hex_path, tmp_path, base_percen
             nodata=-128,
         ) as dst:
             dst.write(np.zeros((SIZE, SIZE), dtype="int16"), 1)  # decoy band
-            dst.write(base_percent.astype("int16"), 2)
+            dst.write(landsat_percent.astype("int16"), 2)
             dst.set_band_description(1, "confidence")
             dst.set_band_description(2, "classification")
 
@@ -415,7 +577,7 @@ def test_landsat_selects_the_classification_band(hex_path, tmp_path, base_percen
     result = run(config, OPTIONS)
 
     counts = dict(zip(result.max_kelp["GRID_ID"], result.max_kelp["maxKelpCount"]))
-    assert counts == {"A": 100, "B": 80, "C": 50, "D": 0}
+    assert counts == {"A": 100, "B": 80, "C": 50, "D": 40}
 
 
 # --- Sentinel-2 ------------------------------------------------------------
@@ -860,7 +1022,7 @@ def test_a_composite_from_another_grid_is_rebuilt(hex_path, tmp_path, landsat_di
     result = run(config, OPTIONS)
 
     counts = dict(zip(result.max_kelp["GRID_ID"], result.max_kelp["maxKelpCount"]))
-    assert counts == {"A": 100, "B": 80, "C": 50, "D": 0}
+    assert counts == {"A": 100, "B": 80, "C": 50, "D": 40}
 
 
 def test_an_interrupted_composite_leaves_nothing_to_reuse(tmp_path, monkeypatch):
@@ -925,7 +1087,7 @@ def test_composite_never_ignores_an_existing_composite(
 
     assert result.mean_raster is None
     counts = dict(zip(result.max_kelp["GRID_ID"], result.max_kelp["maxKelpCount"]))
-    assert counts == {"A": 100, "B": 80, "C": 50, "D": 0}
+    assert counts == {"A": 100, "B": 80, "C": 50, "D": 40}
 
 
 def test_derived_annual_maxima_are_read_with_their_own_nodata(

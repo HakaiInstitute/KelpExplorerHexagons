@@ -45,11 +45,19 @@ ksa_file = "ksa.fgb"
 
 
 [sensors.landsat]
-base_dir = "/mnt/geospatial/Internal/OngoingProjects/Kelp_Explorer/MVP/Landsat_CentralCoast_Inputs/BritishColumbia_quarterly_GeoTIFF_outputs_v02"
+base_dir = "/mnt/geospatial/Internal/OngoingProjects/Kelp_Explorer/MVP/Landsat_CentralCoast_Inputs/BritishColumbia_quarterly_GeoTIFF_outputs_LSM45789v02"
 hex_file = "BC_Hex_10km2_PotentialKelpArea.fgb"
-# quarterly_dir defaults to <base_dir>/LSMerged_Quarterly
-# annual_dir    defaults to <base_dir>/Annual_Max and is built by the pipeline
-#               from the quarterly rasters (annual maximum per year).
+# LSM45789v02 (Landsat 4/5/7/8/9, December 2025) as delivered by Luba. Band 1,
+# kelpPresence, is the percent of the quarter's clear looks classified as kelp;
+# -128 means no clear look. Read in place rather than copied, so the annual
+# maxima the pipeline derives go to <base_dir>/Annual_Max instead of beside it.
+quarterly_dir = "/mnt/geospatial/Internal/OngoingProjects/LUBA_TO_SORT/MESMA_BC_KELP/3_data_BC_1984_2025/BritishColumbia_quarterly_GeoTIFF_outputs_LSM45789v02"
+preferred_band = "kelpPresence"
+# 1982 and 1983 hold one quarter each and are not used - not in maxKelpCount
+# either, which is the pixels with a clear look in any quarter that is read.
+first_year = 1984
+# annual_dir defaults to <base_dir>/Annual_Max and is built by the pipeline
+#            from the quarterly rasters (annual maximum per year).
 
 
 [sensors.s2]

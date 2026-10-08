@@ -13,7 +13,7 @@ and **PlanetScope**.
 | Hexagons | `BC_Hex_10km2` | `BC_Hex_5km2` | `BC_Hex_1km2` |
 | File filter | all GeoTIFFs | `*detections*` | `*detections*` |
 | Pixel values | percent cover (0-100) | detection count (integer) | detection count (integer) |
-| Kelp presence | mean composite > 0 | detected ≥ 3 times | detected ≥ 3 times |
+| `maxKelpCount` counts | pixels with a clear look in any quarter | pixels detected ≥ 3 times in any year | pixels detected ≥ 3 times in any year |
 | Nodata | forced to -128 | from the file | from the file |
 | Area per unit cover | 9 m² (30 m pixel) | 100 m² per present pixel | 9 m² per present pixel |
 | Quality screening | per quarter | per year, from `*observations*` | per year, from `*observations*` |
@@ -155,8 +155,11 @@ things:
 | `0` | The rasters covered it; it never showed kelp | `0` m² |
 | null | No raster ever saw it | null |
 
-A hexagon that never showed kelp has nothing for its coverage to fall short of,
-so its years pass trivially and report `0` m² of kelp. That is a statement about
+For Sentinel-2 and Planet, a hexagon that never showed kelp has nothing for its
+coverage to fall short of, so its years pass trivially and report `0` m² of kelp.
+Landsat's `maxKelpCount` is the pixels ever seen clearly rather than those ever
+holding kelp, so for Landsat `0` cannot happen — a hexagon is either null or
+screened against its habitat like any other. That is a statement about
 a hexagon with no kelp in it, not about a year that was confidently observed to
 be empty. The usual runs exist to keep exactly those rows out.
 
@@ -225,6 +228,10 @@ Landsat run over the 10 km² grid writes:
 | `Landsat_Kelp_10km2Hex_yearly_pass_fail.csv` | 1 = year usable, 0 = screened out, one column per year |
 | `Landsat_Kelp_10km2Hex_annual_filtered.csv` | `nKelp_Sum_<year>` = kelp area in m², blank where the year failed |
 | `Landsat_Kelp_10km2Hex.gpkg` | The above joined to the hexagon geometries |
+| `Landsat_Kelp_10km2Hex_annual_peak_quarter.csv` | Landsat only: `nKelp_Peak_<year>` = proxy area of the best quarter that passed coverage |
+| `Landsat_Kelp_10km2Hex_annual_peak_quarter_which.csv` | Landsat only: `peakQ_<year>` = which quarter that was |
+| `Landsat_Kelp_10km2Hex_annual_detected_count.csv` | Landsat only: `nKelp_Count_<year>` = pixels with any detection × 900 m², the unscaled figure earlier releases used |
+| `Landsat_Kelp_10km2Hex_quarterly_coverage.csv` | Landsat only: clear pixels, % of `maxKelpCount`, pass/fail and proxy area per hexagon-quarter |
 | `mean_landsat_int.tif` | Mean composite over all input rasters, percent cover, int16 (skipped for large grids — see below) |
 
 The hexagon size is in the name because the same sensor aggregated into a
@@ -253,6 +260,20 @@ identifiable only by column order. Any other format keeps the full names.
 **Units.** `nKelp_Sum_<year>` is kelp area in square metres: summed pixel cover
 multiplied by the sensor's area-per-unit-cover factor. For Planet the "cover" is
 binary, so the figure is the number of present pixels × 9 m².
+
+For Landsat that is *detection-scaled* ("proxy") area, the method adopted for
+Kelp Explorer in December 2025: each pixel contributes 900 m² × the share of the
+quarter's clear looks that saw kelp, taking each pixel's highest quarter of the
+year ("max extent", preferred for BC). Every clear look counts toward max extent,
+including those in quarters that failed coverage. The peak-quarter figure is the
+other way to summarise a year: the hexagon's total for each quarter, then the
+best of the quarters that passed. The detected count is neither — every pixel
+with any detection counted as a whole pixel — and is there to compare against
+earlier releases.
+
+The Landsat years start at 1984 (`first_year` in `sensors.toml`): the product
+has a single quarter each for 1982 and 1983, and those are left out of
+everything, `maxKelpCount` included.
 
 ## Sentinel-2 and Planet: detections, not composites
 
@@ -317,7 +338,7 @@ composite_scale = 100.0             # fractions (0-1) read as percent
 | `CellStatistics(..., "MAXIMUM")` | `composite.max_composite` (Landsat annual maxima) |
 | `Int(raster)` | truncation toward zero, then int16 |
 | `ZonalStatisticsAsTable` | `zonal.zonal_stats` — zones rasterised on the value raster's grid using the cell-centre rule, accumulated with `np.bincount` |
-| `Con(raster, 1, 0, "VALUE>0")` + zonal SUM | `zonal.positive` (`maxKelpCount`) |
+| `Con(raster, 1, 0, "VALUE>0")` + zonal SUM | `zonal.positive` (`maxKelpCount`; Landsat counts `zonal.observed` instead) |
 | The `_Masks` folder + zonal SUM | `zonal.observed`, computed on the fly — no mask rasters are written |
 | Planet's mean raster + mask routine | replaced outright by `zonal.at_least` on the detection and observation counts |
 | `SetRasterProperties(nodata=-128)` | applied on read; source files are never modified |
@@ -342,14 +363,29 @@ which leaves the source data untouched and removes an entire intermediate folder
 4. **Planet and Sentinel-2 no longer composite at all.** The notebook averaged
    the fraction rasters, scaled to 0-100, wrote mask rasters and thresholded the
    result. Both now threshold detection counts directly (≥ 3) and take coverage
-   from the observations rasters. Landsat keeps the notebook's logic.
+   from the observations rasters.
 5. **The eligibility floor is a share of the hexagon, not a pixel count.** See
    [The eligibility floor](#the-eligibility-floor) below.
 
+Landsat follows `KelpExplorer_landsat_hex_annual_v2.py`, the October 2026
+revision of the notebook for the LSM45789v02 data, in three more ways:
+
+6. **`maxKelpCount` is the habitat, not the kelp.** It counts the pixels with a
+   clear look in at least one quarter, not those whose mean cover is above
+   zero. Coverage counts clear pixels, so the 75% rule now compares like with
+   like; before, it measured every clear pixel in the hexagon against only the
+   kelp pixels, which let a hexagon pass on clear water alone. The 75-pixel
+   floor therefore asks for 75 pixels of habitat, and hexagons with habitat
+   but no kelp are kept, reporting `0`.
+7. **A quarter with no clear pixel fails.** See
+   [Behaviour worth knowing](#behaviour-worth-knowing).
+8. **Two more annual figures**, the peak quarter and the unscaled detected
+   count, beside max extent (`nKelp_Sum_<year>`). See [Outputs](#outputs).
+
 Everything else — the 75% coverage rule, the July rule, the
-scaling factors, cell-centre zone assignment — is unchanged. The screening logic
-is verified against a verbatim port of the notebook's algorithm on randomised
-inputs (`tests/test_passfail.py`).
+scaling factors, cell-centre zone assignment — is unchanged. The Landsat
+screening is verified against a verbatim port of the v2 script's algorithm on
+randomised inputs (`tests/test_passfail.py`).
 
 ## The eligibility floor
 
@@ -416,13 +452,14 @@ for the next run to pick up.
 
 ## Behaviour worth knowing
 
-A quarter in which a hexagon saw **no** valid pixel does not count as a failure.
-ArcGIS emits no zonal-statistics row for an all-nodata zone, so such quarters were
-invisible to the notebook's logic, and that is reproduced here. The practical
-effect is counterintuitive: a hexagon that is 100% cloud in July **passes**, while
-one that is 60% cloud **fails**. Only partially observed quarters can fail a
-hexagon-year. This is faithful to the original, but it is worth deciding whether
-it is what you want.
+A quarter in which a hexagon saw **no** valid pixel counts as 0 pixels observed,
+so it fails. ArcGIS emits no zonal-statistics row for an all-nodata zone, and the
+original notebook took the missing row as a quarter it had nothing to say about.
+A hexagon 100% clouded in July therefore **passed**, while one 60% clouded
+**failed**. The v2 script fixed that, and so does this pipeline. The fix only
+applies to quarters the data hold: 1984 has no Q1 raster, so nothing fails for
+lacking one, and a year whose data hold a single quarter needs only that quarter
+to pass.
 
 Rasters may be stored **south-up** — rows running north, a positive
 `transform.e`, as the S2 v5 products are. `rasterio`'s bounding box names its
@@ -461,7 +498,7 @@ uv run pytest
 
 149 tests covering grid alignment, zonal statistics (against a brute-force
 reference), detection thresholding, the eligibility floor, the screening logic
-(against the ported notebook algorithm), configuration, and end-to-end runs for
+(against the ported v2 script algorithm), configuration, and end-to-end runs for
 every sensor.
 
 ## Layout
