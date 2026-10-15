@@ -55,12 +55,15 @@ hex_file = "BC_Hex_10km2_PotentialKelpArea.fgb"
 [sensors.s2]
 base_dir = "/mnt/geospatial/Internal/OngoingProjects/SKeMa/quarterly_kelp_maps"
 hex_file = "BC_Hex_5km2_PotentialKelpArea.fgb"
+quarterly_dir = "/mnt/geospatial/Internal/OngoingProjects/SKeMa/quarterly_kelp_maps/v6"
+annual_dir = "/mnt/geospatial/Internal/OngoingProjects/SKeMa/quarterly_kelp_maps/v6"
 # S2 is read exactly like Planet from v3 on: integer *detections* rasters
 # (2024q3_BC_s2l2a_kelp_detections_cog.tif) thresholded at min_detections, with
 # coverage from the companion *observations* rasters. There is one q3 composite
 # per year, so those same rasters are the annual inputs - quarterly_dir,
-# annual_dir and observations_dir all default to <base_dir>/v5. Point them at
-# another version when one lands; the earlier v1/v2 layout was different
+# annual_dir and observations_dir all default to <base_dir>/v5, and are pointed
+# at v6 below (observations_dir follows annual_dir). Bump these when another
+# version lands; the earlier v1/v2 layout was different
 # (*frequency* rasters averaged into a mean composite) and needs
 # presence_from_detections = false, file_pattern = "*frequency*" and
 # composite_scale = 100.0 as well as the path.
