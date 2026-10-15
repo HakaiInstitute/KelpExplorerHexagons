@@ -1,16 +1,27 @@
-"""Kelp extent polygons from detection-count rasters, as GeoParquet.
+"""Kelp extent polygons from the kelp rasters, as GeoParquet.
 
-Replaces the ``PlanetKelpExtent`` notebooks. A pixel holds kelp in a year when
-it was detected at least ``min_detections`` times, the same rule the hexagon
-run uses; the regional rasters are then polygonized on one coast-wide grid, so
-there is a single layer rather than one per region.
+Replaces the ``PlanetKelpExtent`` notebooks, for every sensor. Which pixels hold
+kelp in a year follows the rule the hexagon run uses for that sensor's annual
+figures (see :func:`_inputs`):
+
+* Planet and S2 (detection counts): detected at least ``min_detections`` times
+  that year.
+* Landsat (percent cover): cover above zero in some quarter of the year - the
+  pixels its int16 annual-maximum rasters show, and so the pixels that feed the
+  hexagon annual sums. Read straight off the quarterly rasters, so no run has
+  to have built the annual maxima first.
 
 Two layers can be built:
 
 * the **extent** (the default): kelp in *any* year - the pixel-wise OR of every
-  year, the same pixels ``maxKelpCount`` counts per hexagon.
+  year, which is exactly the union of the annual layer. For the detection
+  sensors that is also the footprint ``maxKelpCount`` counts; Landsat's
+  ``maxKelpCount`` comes off a mean composite instead, which is a smaller set.
 * the **annual extent**: kelp per year, one set of polygons per year with a
   ``year`` column.
+
+Polygons are in the rasters' own CRS: EPSG:3005 for Planet and S2, UTM 9N for
+the Landsat archive.
 
 Regions overlap, so they are OR'd rather than stacked, and their grids differ by
 sub-pixel amounts, so each is snapped onto the union grid with nearest-neighbour
@@ -48,12 +59,9 @@ log = logging.getLogger(__name__)
 #: Tile size, in pixels, that the grid is polygonized in.
 DEFAULT_TILE = 4096
 
-#: Tiles handled by one worker task; the rasters are opened once per task.
-TASKS_PER_BATCH = 4
-
 #: GDAL block cache per worker, in MB. GDAL's default is 5% of RAM *per
 #: process*, which across a pool of 24 claims more than the machine has: a tile
-#: reads through up to 15 rasters at once, and uncapped a worker peaks near
+#: reads through up to 15 Planet rasters at once, and uncapped a worker peaks near
 #: 1.9 GB where 64 MB of cache brings it to ~0.6 GB at the same speed.
 WORKER_GDAL_CACHE_MB = 64
 
@@ -67,6 +75,26 @@ CONNECTIVITY = 8
 
 #: Layer key for the all-years extent; the annual layers are keyed by year.
 ALL_YEARS = None
+
+
+@dataclass(frozen=True)
+class Presence:
+    """When a pixel value counts as kelp; picklable, so workers can take it."""
+
+    threshold: float
+    #: ``>`` rather than ``>=``.
+    strict: bool = False
+    #: Truncate toward zero first, as the int16 derived rasters do.
+    truncate: bool = False
+
+    def __call__(self, values: np.ndarray) -> np.ndarray:
+        if self.truncate:
+            values = np.trunc(values)
+        return values > self.threshold if self.strict else values >= self.threshold
+
+    def describe(self) -> str:
+        op = ">" if self.strict else ">="
+        return f"{op} {self.threshold:g}"
 
 
 @dataclass(frozen=True)
@@ -100,30 +128,16 @@ def build_extent(
     Columns are ``geometry`` and ``area_m2``, plus ``year`` for the annual layer.
     """
     options = options or ExtentOptions()
-    if not config.presence_from_detections:
-        raise ValueError(
-            f"[{config.name}] the kelp extent is built from detection-count "
-            f"rasters, and this sensor is configured with "
-            f"presence_from_detections = false."
-        )
-    if not config.annual_dir.exists():
-        raise FileNotFoundError(
-            f"[{config.name}] annual_dir does not exist: {config.annual_dir}"
-        )
-
     started = time.perf_counter()
-    paths = rasters.list_rasters(config.annual_dir, config.annual_pattern)
-    refs = rasters.label_by_year(paths)
-    if not refs:
-        raise FileNotFoundError(
-            f"No detection rasters matching {config.annual_pattern or '*.tif'} "
-            f"with a year in the name in {config.annual_dir}"
-        )
+    refs, presence, label = _inputs(config)
     by_year = rasters.group_by_year(refs)
     log.info(
-        "Detection rasters: %d files across %s",
+        "%s rasters: %d files across %d years, %d-%d",
+        label.capitalize(),
         len(refs),
-        ", ".join(f"{year} ({len(group)})" for year, group in by_year.items()),
+        len(by_year),
+        min(by_year),
+        max(by_year),
     )
 
     ordered = [ref.path for group in by_year.values() for ref in group]
@@ -136,19 +150,18 @@ def build_extent(
         for _ in group
     ]
     log.info(
-        "Extent grid: %d x %d px at %s m, %s; kelp at >= %d detections%s",
+        "Extent grid: %d x %d px at %s m, %s; kelp at %s %s%s",
         grid.width,
         grid.height,
         grid.resolution[0],
         grid.crs,
-        config.min_detections,
+        presence.describe(),
+        label,
         ", per year" if options.annual else ", in any year",
     )
 
     jobs = _plan(grid, sources, options.tile)
-    interior, edge = _polygonize(
-        jobs, sources, keys, grid, config.min_detections, options.workers
-    )
+    interior, edge = _polygonize(jobs, sources, keys, grid, presence, options.workers)
 
     frames = []
     layer_keys = list(by_year) if options.annual else [ALL_YEARS]
@@ -186,6 +199,42 @@ def build_extent(
     return result
 
 
+def _inputs(config: SensorConfig) -> tuple[list[rasters.RasterRef], Presence, str]:
+    """The rasters to trace, each labelled with its year, and what counts as kelp.
+
+    Mirrors the rasters and rule behind the hexagon run's annual figures.
+    """
+    if config.presence_from_detections:
+        directory, pattern = config.annual_dir, config.annual_pattern
+        refs = _listed(directory, pattern, rasters.label_by_year)
+        return refs, Presence(config.min_detections), "detections"
+
+    if config.derive_annual_max:
+        # Landsat. Kelp in a year is a positive annual maximum, and the maximum
+        # is positive exactly when some quarter is - after the truncation to
+        # int16 the derived annual rasters go through, which turns 0.4% to 0.
+        directory, pattern = config.quarterly_dir, config.file_pattern
+        refs = _listed(directory, pattern, rasters.label_by_quarter)
+        return refs, Presence(0, strict=True, truncate=True), "% cover"
+
+    # Cover rasters shipped annual (the S2 v1/v2 layout): any positive cover is
+    # summed into the hexagon totals, so any positive cover is kelp here.
+    refs = _listed(config.annual_dir, config.annual_pattern, rasters.label_by_year)
+    return refs, Presence(0, strict=True), "cover"
+
+
+def _listed(directory: Path, pattern: str | None, label) -> list[rasters.RasterRef]:
+    if not directory.exists():
+        raise FileNotFoundError(f"Raster directory does not exist: {directory}")
+    refs = label(rasters.list_rasters(directory, pattern))
+    if not refs:
+        raise FileNotFoundError(
+            f"No rasters matching {pattern or '*.tif'} with a date in the name "
+            f"in {directory}"
+        )
+    return refs
+
+
 # --- Tiling ----------------------------------------------------------------
 
 #: (tile window, indices of the sources that reach it)
@@ -213,17 +262,18 @@ def _polygonize(
     sources,
     keys: list,
     grid: Grid,
-    threshold: int,
+    presence: Presence,
     workers: int | None,
 ) -> tuple[dict, dict]:
-    """Run the tiles, collecting interior and edge polygons per layer."""
+    """Run the tiles, collecting interior and edge polygons per layer.
+
+    One tile per task: opening the rasters again is cheap next to reading a
+    tile through them, and Landsat's small grid needs the finer split to keep
+    every worker busy.
+    """
     interior: dict = defaultdict(list)
     edge: dict = defaultdict(list)
-
-    batches = [
-        jobs[i : i + TASKS_PER_BATCH] for i in range(0, len(jobs), TASKS_PER_BATCH)
-    ]
-    args = [(sources, keys, grid, threshold, batch) for batch in batches]
+    args = [(sources, keys, grid, presence, job) for job in jobs]
 
     def collect(results) -> None:
         for done, (inner, outer) in enumerate(results, 1):
@@ -231,25 +281,25 @@ def _polygonize(
                 interior[key].extend(geoms)
             for key, geoms in outer.items():
                 edge[key].extend(geoms)
-            if done % 50 == 0 or done == len(batches):
+            if done % 50 == 0 or done == len(jobs):
                 log.info(
-                    "  %d/%d batches | %d interior + %d edge polygons",
+                    "  %d/%d tiles | %d interior + %d edge polygons",
                     done,
-                    len(batches),
+                    len(jobs),
                     sum(map(len, interior.values())),
                     sum(map(len, edge.values())),
                 )
 
-    workers = workers or _default_workers(len(batches))
+    workers = workers or _default_workers(len(jobs))
     if workers == 1:
-        collect(map(_polygonize_batch, args))
+        collect(map(_polygonize_tile, args))
     else:
         with cf.ProcessPoolExecutor(max_workers=workers) as pool:
-            collect(pool.map(_polygonize_batch, args))
+            collect(pool.map(_polygonize_tile, args))
     return interior, edge
 
 
-def _default_workers(batches: int) -> int:
+def _default_workers(tasks: int) -> int:
     """One worker per CPU, as far as half the machine's memory stretches."""
     workers = os.cpu_count() or 1
     try:
@@ -257,37 +307,33 @@ def _default_workers(batches: int) -> int:
         workers = min(workers, max(1, memory // 2 // WORKER_MEMORY))
     except ValueError, OSError, AttributeError:  # pragma: no cover - not POSIX
         pass
-    return max(1, min(workers, batches))
+    return max(1, min(workers, tasks))
 
 
-def _polygonize_batch(args) -> tuple[dict, dict]:
-    """Polygonize a batch of tiles, splitting polygons by whether they hit an edge.
+def _polygonize_tile(args) -> tuple[dict, dict]:
+    """Polygonize one tile, splitting polygons by whether they hit its edge.
 
     Runs in a worker process, so it takes and returns only picklable values.
     """
-    sources, keys, grid, threshold, jobs = args
-    interior: dict = defaultdict(list)
-    edge: dict = defaultdict(list)
+    sources, keys, grid, presence, (window, source_indices) = args
+    interior: dict = {}
+    edge: dict = {}
 
+    masks: dict = {}
     with (
         rasterio.Env(GDAL_CACHEMAX=WORKER_GDAL_CACHE_MB),
         _aligned_readers(sources, grid) as read,
     ):
-        for window, source_indices in jobs:
-            masks: dict = {}
-            for index in source_indices:
-                values, valid = read(index, window)
-                present = valid & (values >= threshold)
-                key = keys[index]
-                masks[key] = present if key not in masks else masks[key] | present
+        for index in source_indices:
+            values, valid = read(index, window)
+            present = valid & presence(values)
+            key = keys[index]
+            masks[key] = present if key not in masks else masks[key] | present
 
-            transform = windows.transform(window, grid.transform)
-            for key, mask in masks.items():
-                inner, outer = _trace(mask, transform)
-                interior[key].extend(inner)
-                edge[key].extend(outer)
-
-    return dict(interior), dict(edge)
+    transform = windows.transform(window, grid.transform)
+    for key, mask in masks.items():
+        interior[key], edge[key] = _trace(mask, transform)
+    return interior, edge
 
 
 def _trace(mask: np.ndarray, transform) -> tuple[list, list]:

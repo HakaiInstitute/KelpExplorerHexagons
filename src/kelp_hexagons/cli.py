@@ -109,10 +109,12 @@ def build_parser() -> argparse.ArgumentParser:
         "extent",
         help="Polygonize the kelp extent into a GeoParquet layer.",
         description=(
-            "Trace the pixels detected at least min_detections times as polygons, "
-            "across every region at once. By default a pixel counts when it held "
-            "kelp in any year; --annual writes one set of polygons per year "
-            "instead, with a year column."
+            "Trace the kelp pixels as polygons, across every region at once. A "
+            "pixel holds kelp in a year when it was detected at least "
+            "min_detections times (Planet, S2) or showed cover in some quarter "
+            "(Landsat). By default a pixel counts when it held kelp in any year; "
+            "--annual writes one set of polygons per year instead, with a year "
+            "column."
         ),
     )
     _add_config_args(extent_parser)

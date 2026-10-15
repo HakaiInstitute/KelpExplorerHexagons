@@ -5,12 +5,15 @@ from pathlib import Path
 import geopandas as gpd
 import numpy as np
 import pytest
+import rasterio
 from affine import Affine
 from conftest import ORIGIN_X, ORIGIN_Y, RES, SIZE, write_raster
 
+from kelp_hexagons import composite, rasters
 from kelp_hexagons.cli import main
 from kelp_hexagons.config import load_config
 from kelp_hexagons.extent import ExtentOptions, build_extent, extent_path
+from kelp_hexagons.grid import Grid
 
 PIXEL_M2 = RES * RES
 
@@ -145,10 +148,142 @@ def test_no_kelp_still_writes_an_empty_layer(tmp_path):
     assert list(written.columns) == ["year", "geometry", "area_m2"]
 
 
-def test_sensors_without_detection_counts_are_refused(tmp_path):
-    config = load_config("landsat", None, overrides={"base_dir": str(tmp_path)})
-    with pytest.raises(ValueError, match="presence_from_detections"):
-        build_extent(config)
+# --- Landsat and Sentinel-2 ----------------------------------------------
+
+
+def write_landsat_quarter(directory: Path, date: str, values: np.ndarray) -> Path:
+    """Percent cover, named like ``BritishColumbia_LSmerged_2018-07-01.tif``."""
+    return write_raster(
+        directory / f"BritishColumbia_LSmerged_{date}.tif",
+        values,
+        nodata=-128,
+        dtype="float32",
+    )
+
+
+@pytest.fixture
+def landsat_quarters(tmp_path) -> Path:
+    """Two years of quarters, with kelp in some quarters and not others.
+
+    2018 Q1: 2 x 2 px at 40% -> kelp in 2018, though Q3 is bare there
+    2018 Q3: 1 x 3 px at 0.5% -> under 1%, truncated away like the annual max
+    2019 Q2: 3 x 3 px at 1%   -> kelp in 2019
+    2019 Q3: nodata over a block that is never kelp
+    """
+    directory = tmp_path / "landsat"
+    bare = np.zeros((SIZE, SIZE), dtype=np.float32)
+
+    q1 = bare.copy()
+    q1[0:2, 0:2] = 40
+    q3 = bare.copy()
+    q3[10, 0:3] = 0.5
+    write_landsat_quarter(directory, "2018-01-01", q1)
+    write_landsat_quarter(directory, "2018-07-01", q3)
+
+    q2 = bare.copy()
+    q2[5:8, 5:8] = 1
+    gap = bare.copy()
+    gap[15:20, 15:20] = -128
+    write_landsat_quarter(directory, "2019-04-01", q2)
+    write_landsat_quarter(directory, "2019-07-01", gap)
+    return directory
+
+
+def landsat(tmp_path: Path, directory: Path):
+    return load_config(
+        "landsat",
+        None,
+        overrides={
+            "quarterly_dir": str(directory),
+            # never read: the extent works from the quarters, not annual maxima
+            "annual_dir": str(tmp_path / "no_such_annual_dir"),
+            "output_dir": str(tmp_path / "outputs"),
+        },
+    )
+
+
+def test_landsat_kelp_is_any_quarter_with_cover(tmp_path, landsat_quarters):
+    config = landsat(tmp_path, landsat_quarters)
+    annual = build_extent(config, ExtentOptions(annual=True, workers=1))
+    extent = build_extent(config, ExtentOptions(workers=1))
+
+    by_year = annual.groupby("year")["area_m2"].sum().to_dict()
+    assert by_year == {2018: 4 * PIXEL_M2, 2019: 9 * PIXEL_M2}
+    # the default layer is the union of the annual one
+    assert extent["area_m2"].sum() == 13 * PIXEL_M2
+    assert extent_path(config) == tmp_path / "outputs/Landsat_Kelp_Extent.parquet"
+
+
+def test_landsat_years_match_the_derived_annual_maxima(tmp_path, landsat_quarters):
+    """Per year, the extent covers the pixels the hexagon run's annual max shows."""
+    config = landsat(tmp_path, landsat_quarters)
+    annual = build_extent(config, ExtentOptions(annual=True, workers=1))
+
+    quarters = rasters.label_by_quarter(rasters.list_rasters(landsat_quarters))
+    for year, refs in rasters.group_by_year(quarters).items():
+        paths = [ref.path for ref in refs]
+        out = composite.max_composite(
+            paths, Grid.union(paths), tmp_path / f"max_{year}.tif", force_nodata=-128
+        )
+        with rasterio.open(out) as src:
+            maximum = src.read(1)
+            kelp_pixels = int(((maximum > 0) & (maximum != src.nodata)).sum())
+        traced = annual.loc[annual["year"] == year, "area_m2"].sum() / PIXEL_M2
+        assert traced == kelp_pixels
+
+
+def test_s2_south_up_rasters_land_the_right_way_up(tmp_path):
+    """The SKeMa v5+ products are stored south-up; the polygons must not flip."""
+    directory = tmp_path / "s2"
+    values = np.zeros((SIZE, SIZE), dtype=np.uint16)
+    values[0:2, 0:4] = 6  # the first rows of a south-up raster are its south edge
+    south_up = Affine(RES, 0.0, ORIGIN_X, 0.0, RES, ORIGIN_Y - SIZE * RES)
+    write_raster(
+        directory / "2024q3_BC_s2l2a_kelp_detections_cog.tif",
+        values,
+        nodata=0,
+        dtype="uint16",
+        transform=south_up,
+    )
+    config = load_config(
+        "s2",
+        None,
+        overrides={"base_dir": str(directory), "annual_dir": str(directory)},
+    )
+
+    frame = build_extent(
+        config, ExtentOptions(output=tmp_path / "s2.parquet", workers=1)
+    )
+
+    assert frame["area_m2"].sum() == 8 * PIXEL_M2
+    left, bottom, right, top = frame.total_bounds
+    assert (left, bottom) == (ORIGIN_X, ORIGIN_Y - SIZE * RES)
+    assert (right, top) == (ORIGIN_X + 4 * RES, ORIGIN_Y - (SIZE - 2) * RES)
+
+
+def test_the_older_s2_cover_layout_counts_any_cover(tmp_path):
+    """v1/v2 *frequency* rasters: any positive cover is summed, so it is kelp."""
+    directory = tmp_path / "s2"
+    values = np.zeros((SIZE, SIZE), dtype=np.float32)
+    values[2:4, 2:4] = 0.05
+    write_raster(
+        directory / "2020_BC_kelp_frequency.tif", values, nodata=-1, dtype="float32"
+    )
+    config = load_config(
+        "s2",
+        None,
+        overrides={
+            "base_dir": str(directory),
+            "annual_dir": str(directory),
+            "file_pattern": "*frequency*",
+            "presence_from_detections": False,
+        },
+    )
+
+    frame = build_extent(
+        config, ExtentOptions(annual=True, output=tmp_path / "s2.parquet", workers=1)
+    )
+    assert frame.groupby("year")["area_m2"].sum().to_dict() == {2020: 4 * PIXEL_M2}
 
 
 def test_cli_writes_the_any_year_extent_by_default(tmp_path, two_years):

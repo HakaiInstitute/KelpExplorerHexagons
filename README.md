@@ -167,8 +167,8 @@ pipeline reads the `classification` band directly from multi-band inputs.
 ## Kelp extent polygons
 
 `extent` traces the kelp pixels themselves as polygons, coast-wide, into a
-single GeoParquet. It replaces the `PlanetKelpExtent` notebooks and works for any
-sensor read from detection counts (Planet, and S2 from v5).
+single GeoParquet. It replaces the `PlanetKelpExtent` notebooks, and works for
+all three sensors.
 
 ```bash
 # kelp in any year -> outputs/Planet_Kelp_Extent.parquet
@@ -176,13 +176,34 @@ uv run kelp-hex extent --sensor planet
 
 # kelp per year, with a `year` column -> outputs/Planet_Kelp_Extent_Annual.parquet
 uv run kelp-hex extent --sensor planet --annual
+
+uv run kelp-hex extent --sensor s2       # S2_Kelp_Extent.parquet
+uv run kelp-hex extent --sensor landsat  # Landsat_Kelp_Extent.parquet
 ```
 
-A pixel is kelp when it was detected at least `min_detections` times, the same
-rule `run` uses, so the default layer covers exactly the pixels `maxKelpCount`
-counts. It reads the detection rasters in `annual_dir` matching `annual_pattern`,
-and every column is `geometry` and `area_m2` (plus `year` with `--annual`), in
-EPSG:3005.
+Which pixels hold kelp in a year follows the rule behind the hexagon run's
+annual figures for that sensor:
+
+| | Kelp in a year when | Read from | CRS |
+|---|---|---|---|
+| Planet | detected ≥ `min_detections` times | `annual_dir`, `annual_pattern` | EPSG:3005 |
+| Sentinel-2 | detected ≥ `min_detections` times | `annual_dir`, `annual_pattern` | EPSG:3005 |
+| Landsat | cover > 0 in some quarter (truncated to whole percent) | `quarterly_dir`, `file_pattern` | UTM 9N, as the rasters |
+
+For Landsat that is exactly the set of pixels its int16 annual maxima show,
+which are the pixels feeding the hexagon annual sums. It is read off the
+quarterly rasters directly, so `Annual_Max/` does not need to exist.
+
+The default layer is kelp in *any* year, which is always the union of the
+`--annual` layer. For Planet and S2 that is also the footprint `maxKelpCount`
+counts. Landsat's `maxKelpCount` comes off the mean composite instead, so it is a
+smaller set: a pixel with 2% cover in one quarter of 169 is in the extent but
+averages to 0.
+
+Every layer has the columns `geometry` and `area_m2` (plus `year` with
+`--annual`). `area_m2` is the polygon's area, made of whole pixels; for Landsat's
+fractional cover that is more than the cover-weighted kelp area the hexagon
+outputs report.
 
 The regional rasters overlap and sit a sub-pixel distance off one another's
 grids, so they are snapped onto one grid and OR'd, not stacked. The grid is
@@ -190,7 +211,8 @@ polygonized in tiles (`--tile`, 4096 px by default) across worker processes
 (`--workers`), and polygons that reach a tile edge are unioned at the end, so a
 bed spanning a seam comes out as one feature. Polygons are traced with
 8-connectivity; beds meeting only at a corner become one feature, sometimes a
-MultiPolygon. The whole BC coast takes about three minutes on 24 cores.
+MultiPolygon. On 24 cores each layer takes 1–3 minutes: S2 about one, Planet
+and Landsat about three.
 
 `--output-dir` and `-o/--output` move the result.
 
