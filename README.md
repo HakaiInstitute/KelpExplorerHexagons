@@ -164,6 +164,36 @@ be empty. The usual runs exist to keep exactly those rows out.
 materialised as single-band files, as the notebook did. It is not required — the
 pipeline reads the `classification` band directly from multi-band inputs.
 
+## Kelp extent polygons
+
+`extent` traces the kelp pixels themselves as polygons, coast-wide, into a
+single GeoParquet. It replaces the `PlanetKelpExtent` notebooks and works for any
+sensor read from detection counts (Planet, and S2 from v5).
+
+```bash
+# kelp in any year -> outputs/Planet_Kelp_Extent.parquet
+uv run kelp-hex extent --sensor planet
+
+# kelp per year, with a `year` column -> outputs/Planet_Kelp_Extent_Annual.parquet
+uv run kelp-hex extent --sensor planet --annual
+```
+
+A pixel is kelp when it was detected at least `min_detections` times, the same
+rule `run` uses, so the default layer covers exactly the pixels `maxKelpCount`
+counts. It reads the detection rasters in `annual_dir` matching `annual_pattern`,
+and every column is `geometry` and `area_m2` (plus `year` with `--annual`), in
+EPSG:3005.
+
+The regional rasters overlap and sit a sub-pixel distance off one another's
+grids, so they are snapped onto one grid and OR'd, not stacked. The grid is
+polygonized in tiles (`--tile`, 4096 px by default) across worker processes
+(`--workers`), and polygons that reach a tile edge are unioned at the end, so a
+bed spanning a seam comes out as one feature. Polygons are traced with
+8-connectivity; beds meeting only at a corner become one feature, sometimes a
+MultiPolygon. The whole BC coast takes about three minutes on 24 cores.
+
+`--output-dir` and `-o/--output` move the result.
+
 ## Building a hexagon layer
 
 `make-grid` builds a new hexagon layer from scratch, for when you want to
@@ -476,5 +506,6 @@ src/kelp_hexagons/
   hexagons.py    hexagon I/O and the spatial index
   passfail.py    data-quality screening
   pipeline.py    orchestration
+  extent.py      kelp extent polygons (GeoParquet)
   cli.py         the kelp-hex command
 ```
