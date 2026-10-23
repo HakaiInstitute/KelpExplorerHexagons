@@ -84,5 +84,12 @@ hex_file = "BC_Hex_1km2_PotentialKelpArea.fgb"
 # *observations* rasters (2024q3_Haida_Gwaii_observations_cog.tif), which sit in
 # the same folder unless observations_dir says otherwise. quarterly_dir,
 # annual_dir and observations_dir all default to base_dir.
+#
+# Both patterns are pinned to the _cog products: the folder also holds older,
+# narrower non-COG North_Coast rasters (2021q3_North_Coast_kelp_detections.tif,
+# 2021q3_North_Coast_observations.tif, ...) that the bare *detections* and
+# *observations* would pick up too, counting North Coast twice in each year.
+file_pattern = "*detections_cog*"
+observations_pattern = "*observations_cog*"
 # min_detections = 3
 # min_observations = 3
