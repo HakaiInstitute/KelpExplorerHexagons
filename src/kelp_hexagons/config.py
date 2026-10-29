@@ -174,6 +174,8 @@ class SensorConfig:
     observations_pattern: str | None = None
     min_detections: int = MIN_DETECTIONS
     min_observations: int = MIN_OBSERVATIONS
+    #: Rasters dated before this year are left out of every run; ``None`` keeps all.
+    first_year: int | None = None
     #: Hexagon size the output names carry, e.g. ``10km2Hex``. Read off
     #: ``hex_file`` where it follows the naming convention; ``None`` means the
     #: pipeline measures it from the layer instead. See :func:`hex_label`.
@@ -405,6 +407,7 @@ def load_config(
     # a count is only meaningful next to the grid it was worked out on, and the
     # run derives one from min_kelp_fraction that suits the grid it is given.
     min_max_kelp_count = pick("min_max_kelp_count")
+    first_year = pick("first_year")
 
     presence_from_detections = bool(
         pick("presence_from_detections", defaults.presence_from_detections)
@@ -442,6 +445,7 @@ def load_config(
         ),
         min_detections=int(pick("min_detections", MIN_DETECTIONS)),
         min_observations=int(pick("min_observations", MIN_OBSERVATIONS)),
+        first_year=None if first_year is None else int(first_year),
         min_max_kelp_count=(
             None if min_max_kelp_count is None else int(min_max_kelp_count)
         ),

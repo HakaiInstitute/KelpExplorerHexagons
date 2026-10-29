@@ -224,6 +224,11 @@ def _add_config_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--annual-dir", type=Path, help="Override the annual raster dir."
     )
+    parser.add_argument(
+        "--first-year",
+        type=int,
+        help="Leave out rasters dated before this year.",
+    )
 
 
 def _config_path(args: argparse.Namespace) -> Path | None:
@@ -248,6 +253,7 @@ def _config_from_args(args: argparse.Namespace):
             "base_dir": args.base_dir,
             "quarterly_dir": args.quarterly_dir,
             "annual_dir": args.annual_dir,
+            "first_year": args.first_year,
             "output_dir": getattr(args, "output_dir", None),
         },
     )
@@ -298,6 +304,7 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
             f"which is measured from the layer at run time"
         )
     print(f"file pattern      {config.file_pattern or '(all GeoTIFFs)'}")
+    print(f"first year        {config.first_year or '(all years)'}")
     print(f"forced nodata     {config.force_nodata}")
     print(f"composite scale   {config.composite_scale}")
     print(f"pixel scaling     {config.px_scaling_factor} m2 per unit cover")
@@ -321,7 +328,7 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
         if not directory.exists():
             print("  (directory does not exist)")
             continue
-        found = rasters.list_rasters(directory, pattern)
+        found = rasters.list_rasters(directory, pattern, config.first_year)
         if not found:
             print("  (none matched)")
         for path in found:
@@ -364,7 +371,9 @@ def _hexagon_and_pixel(config) -> tuple[float, float] | None:
     """Hexagon size in km2 and pixel size in metres, or ``None`` if unreadable."""
     try:
         area_km2 = hex_area_km2(read_hexagons(config.hex_path))
-        paths = rasters.list_rasters(config.quarterly_dir, config.file_pattern)
+        paths = rasters.list_rasters(
+            config.quarterly_dir, config.file_pattern, config.first_year
+        )
         if not paths:
             return None
         with rasterio.open(paths[0]) as src:
@@ -393,7 +402,9 @@ def _report_union_grid(config) -> None:
     """Report the combined analysis grid, and whether it can be written out."""
     if not config.quarterly_dir.exists():
         return
-    paths = rasters.list_rasters(config.quarterly_dir, config.file_pattern)
+    paths = rasters.list_rasters(
+        config.quarterly_dir, config.file_pattern, config.first_year
+    )
     if not paths:
         return
 

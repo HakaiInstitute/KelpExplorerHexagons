@@ -21,11 +21,14 @@ _MONTH_TO_QUARTER = {1: "Q1", 4: "Q2", 7: "Q3", 10: "Q4"}
 _YEAR_RE = re.compile(r"(\d{4})")
 
 
-def list_rasters(directory: Path, pattern: str | None = None) -> list[Path]:
+def list_rasters(
+    directory: Path, pattern: str | None = None, first_year: int | None = None
+) -> list[Path]:
     """GeoTIFFs in ``directory``, optionally filtered by an ``fnmatch`` pattern.
 
     Non-recursive and sorted, matching ``arcpy.ListRasters`` in the original
-    notebook.
+    notebook. ``first_year`` drops rasters dated before it; a name with no year
+    in it is kept, to be reported by whatever labels it.
     """
     directory = Path(directory)
     if not directory.is_dir():
@@ -37,6 +40,8 @@ def list_rasters(directory: Path, pattern: str | None = None) -> list[Path]:
     ]
     if pattern:
         found = [p for p in found if fnmatch.fnmatch(p.name, pattern)]
+    if first_year is not None:
+        found = [p for p in found if (extract_year(p.name) or first_year) >= first_year]
     return sorted(found)
 
 

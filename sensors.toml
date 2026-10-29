@@ -45,11 +45,17 @@ ksa_file = "ksa.fgb"
 
 
 [sensors.landsat]
-base_dir = "/mnt/geospatial/Internal/OngoingProjects/Kelp_Explorer/MVP/Landsat_CentralCoast_Inputs/BritishColumbia_quarterly_GeoTIFF_outputs_v02"
 hex_file = "BC_Hex_10km2_PotentialKelpArea.fgb"
-# quarterly_dir defaults to <base_dir>/LSMerged_Quarterly
-# annual_dir    defaults to <base_dir>/Annual_Max and is built by the pipeline
-#               from the quarterly rasters (annual maximum per year).
+# The LSM45789v02 mosaic: the same layout as v02 but reaching west to ~133 W, so
+# it takes in Haida Gwaii, which the v02 LSMerged_Quarterly stack stops short of
+# at ~131.1 W. The quarterly rasters sit flat in the folder rather than under
+# LSMerged_Quarterly, and the annual maxima the pipeline builds from them go
+# beside the older Landsat inputs, so both directories are set explicitly.
+quarterly_dir = "/mnt/geospatial/Internal/OngoingProjects/LUBA_TO_SORT/MESMA_BC_KELP/3_data_BC_1984_2025/BritishColumbia_quarterly_GeoTIFF_outputs_LSM45789v02"
+annual_dir = "/mnt/geospatial/Internal/OngoingProjects/Kelp_Explorer/MVP/Landsat_CentralCoast_Inputs/BritishColumbia_quarterly_GeoTIFF_outputs_LSM45789v02/Annual_Max"
+# Coverage before 1984 is too patchy to report, so 1982-83 are left out of the
+# hexagons and the extent alike.
+first_year = 1984
 
 
 [sensors.s2]

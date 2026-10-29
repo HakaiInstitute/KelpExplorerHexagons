@@ -263,7 +263,9 @@ def run(config: SensorConfig, options: RunOptions | None = None) -> RunResult:
     config = _label_outputs(config, area_km2)
     zones = to_zones(hexagons)
 
-    quarterly = rasters.list_rasters(config.quarterly_dir, config.file_pattern)
+    quarterly = rasters.list_rasters(
+        config.quarterly_dir, config.file_pattern, config.first_year
+    )
     if not quarterly:
         raise FileNotFoundError(
             f"No rasters matching {config.file_pattern or '*.tif'} in "
@@ -499,7 +501,9 @@ def _annual_rasters(
     if config.derive_annual_max:
         _build_annual_maxima(config, quarterly, options)
 
-    found = rasters.list_rasters(config.annual_dir, config.annual_pattern)
+    found = rasters.list_rasters(
+        config.annual_dir, config.annual_pattern, config.first_year
+    )
     if not found:
         raise FileNotFoundError(
             f"No annual rasters matching {config.annual_pattern or '*.tif'} in "
@@ -618,7 +622,9 @@ def _observation_screening(
             f"[{config.name}] presence_from_detections is set but observations_dir "
             f"is not configured."
         )
-    paths = rasters.list_rasters(directory, config.observations_pattern)
+    paths = rasters.list_rasters(
+        directory, config.observations_pattern, config.first_year
+    )
     if not paths:
         raise FileNotFoundError(
             f"No observation rasters matching "

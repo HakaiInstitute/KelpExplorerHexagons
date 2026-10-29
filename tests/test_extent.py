@@ -90,6 +90,13 @@ def test_the_detection_bar_is_configurable(tmp_path, two_years):
     assert by_year == {2018: 10 * PIXEL_M2, 2019: 15 * PIXEL_M2}
 
 
+def test_years_before_the_first_are_left_out(tmp_path, two_years):
+    config = planet(tmp_path, two_years, first_year=2019)
+    frame = build_extent(config, ExtentOptions(annual=True, workers=1))
+
+    assert frame.groupby("year")["area_m2"].sum().to_dict() == {2019: 9 * PIXEL_M2}
+
+
 def test_a_bed_across_tile_seams_comes_out_whole(tmp_path):
     """Traced in 4 px tiles, a 10 x 10 bed spans nine of them and is one polygon."""
     directory = tmp_path / "planet"

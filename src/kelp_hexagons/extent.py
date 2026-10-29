@@ -204,9 +204,10 @@ def _inputs(config: SensorConfig) -> tuple[list[rasters.RasterRef], Presence, st
 
     Mirrors the rasters and rule behind the hexagon run's annual figures.
     """
+    first_year = config.first_year
     if config.presence_from_detections:
         directory, pattern = config.annual_dir, config.annual_pattern
-        refs = _listed(directory, pattern, rasters.label_by_year)
+        refs = _listed(directory, pattern, first_year, rasters.label_by_year)
         return refs, Presence(config.min_detections), "detections"
 
     if config.derive_annual_max:
@@ -214,19 +215,22 @@ def _inputs(config: SensorConfig) -> tuple[list[rasters.RasterRef], Presence, st
         # is positive exactly when some quarter is - after the truncation to
         # int16 the derived annual rasters go through, which turns 0.4% to 0.
         directory, pattern = config.quarterly_dir, config.file_pattern
-        refs = _listed(directory, pattern, rasters.label_by_quarter)
+        refs = _listed(directory, pattern, first_year, rasters.label_by_quarter)
         return refs, Presence(0, strict=True, truncate=True), "% cover"
 
     # Cover rasters shipped annual (the S2 v1/v2 layout): any positive cover is
     # summed into the hexagon totals, so any positive cover is kelp here.
-    refs = _listed(config.annual_dir, config.annual_pattern, rasters.label_by_year)
+    directory, pattern = config.annual_dir, config.annual_pattern
+    refs = _listed(directory, pattern, first_year, rasters.label_by_year)
     return refs, Presence(0, strict=True), "cover"
 
 
-def _listed(directory: Path, pattern: str | None, label) -> list[rasters.RasterRef]:
+def _listed(
+    directory: Path, pattern: str | None, first_year: int | None, label
+) -> list[rasters.RasterRef]:
     if not directory.exists():
         raise FileNotFoundError(f"Raster directory does not exist: {directory}")
-    refs = label(rasters.list_rasters(directory, pattern))
+    refs = label(rasters.list_rasters(directory, pattern, first_year))
     if not refs:
         raise FileNotFoundError(
             f"No rasters matching {pattern or '*.tif'} with a date in the name "
