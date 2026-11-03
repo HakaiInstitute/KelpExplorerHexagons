@@ -10,6 +10,7 @@ from rasterio.errors import RasterioIOError
 
 from kelp_hexagons import rasters
 from kelp_hexagons.config import load_config, load_paths, sensor_names
+from kelp_hexagons.extent import DEFAULT_TILE, ExtentOptions, build_extent
 from kelp_hexagons.grid import Grid
 from kelp_hexagons.hexagons import hex_area_km2, read_hexagons
 from kelp_hexagons.hexgrid import make_grid, output_name
@@ -104,6 +105,45 @@ def build_parser() -> argparse.ArgumentParser:
     _add_config_args(inspect_parser)
     inspect_parser.set_defaults(func=_cmd_inspect)
 
+    extent_parser = subparsers.add_parser(
+        "extent",
+        help="Polygonize the kelp extent into a GeoParquet layer.",
+        description=(
+            "Trace the kelp pixels as polygons, across every region at once. A "
+            "pixel holds kelp in a year when it was detected at least "
+            "min_detections times (Planet, S2) or showed cover in some quarter "
+            "(Landsat). By default a pixel counts when it held kelp in any year; "
+            "--annual writes one set of polygons per year instead, with a year "
+            "column."
+        ),
+    )
+    _add_config_args(extent_parser)
+    extent_parser.add_argument(
+        "--annual",
+        action="store_true",
+        help="Write the extent per year rather than across all years.",
+    )
+    extent_parser.add_argument(
+        "--output-dir", type=Path, help="Where the GeoParquet is written."
+    )
+    extent_parser.add_argument(
+        "-o",
+        "--output",
+        type=Path,
+        help="Output file, name and all (default: <output-dir>/"
+        "<Sensor>_Kelp_Extent[_Annual].parquet).",
+    )
+    extent_parser.add_argument(
+        "--tile",
+        type=int,
+        default=DEFAULT_TILE,
+        help=f"Polygonizing tile size in pixels (default: {DEFAULT_TILE}).",
+    )
+    extent_parser.add_argument(
+        "--workers", type=int, help="Worker processes (default: one per CPU)."
+    )
+    extent_parser.set_defaults(func=_cmd_extent)
+
     grid_parser = subparsers.add_parser(
         "make-grid",
         help="Build a hexagon layer covering the kelp search area.",
@@ -184,6 +224,11 @@ def _add_config_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--annual-dir", type=Path, help="Override the annual raster dir."
     )
+    parser.add_argument(
+        "--first-year",
+        type=int,
+        help="Leave out rasters dated before this year.",
+    )
 
 
 def _config_path(args: argparse.Namespace) -> Path | None:
@@ -208,6 +253,7 @@ def _config_from_args(args: argparse.Namespace):
             "base_dir": args.base_dir,
             "quarterly_dir": args.quarterly_dir,
             "annual_dir": args.annual_dir,
+            "first_year": args.first_year,
             "output_dir": getattr(args, "output_dir", None),
         },
     )
@@ -227,6 +273,19 @@ def _cmd_run(args: argparse.Namespace) -> int:
         composite=args.composite,
     )
     run(config, options)
+    return 0
+
+
+def _cmd_extent(args: argparse.Namespace) -> int:
+    config = _config_from_args(args)
+    options = ExtentOptions(
+        annual=args.annual,
+        output=args.output,
+        tile=args.tile,
+        workers=args.workers,
+    )
+    frame = build_extent(config, options)
+    print(f"Wrote {len(frame)} kelp polygons")
     return 0
 
 

@@ -106,6 +106,12 @@ def test_planet_reads_detections_and_observations(config_file, tmp_path):
     assert config.min_observations == 3
 
 
+def test_first_year_defaults_to_every_year(config_file):
+    assert load_config("planet", config_file).first_year is None
+    config = load_config("planet", config_file, overrides={"first_year": "1984"})
+    assert config.first_year == 1984
+
+
 def test_planet_thresholds_can_be_overridden(config_file):
     config = load_config("planet", config_file, overrides={"min_detections": 5})
     assert config.min_detections == 5

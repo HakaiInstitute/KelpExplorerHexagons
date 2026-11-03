@@ -64,6 +64,22 @@ def test_list_rasters_filters_and_sorts(tmp_path):
     ]
 
 
+def test_list_rasters_drops_years_before_the_first(tmp_path):
+    for name in (
+        "BritishColumbia_LSmerged_1983-10-01.tif",
+        "BritishColumbia_LSmerged_1984-01-01.tif",
+        "BritishColumbia_LSmerged_1985-07-01.tif",
+        "undated.tif",
+    ):
+        (tmp_path / name).touch()
+
+    assert [p.name for p in list_rasters(tmp_path, first_year=1984)] == [
+        "BritishColumbia_LSmerged_1984-01-01.tif",
+        "BritishColumbia_LSmerged_1985-07-01.tif",
+        "undated.tif",
+    ]
+
+
 def test_list_rasters_rejects_a_missing_directory(tmp_path):
     with pytest.raises(NotADirectoryError):
         list_rasters(tmp_path / "nope")
