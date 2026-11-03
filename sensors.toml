@@ -56,6 +56,9 @@ annual_dir = "/mnt/geospatial/Internal/OngoingProjects/Kelp_Explorer/MVP/Landsat
 # Coverage before 1984 is too patchy to report, so 1982-83 are left out of the
 # hexagons and the extent alike.
 first_year = 1984
+# Band 1, kelpPresence, is the percent of the quarter's clear looks classified
+# as kelp; -128 means no clear look.
+preferred_band = "kelpPresence"
 
 
 [sensors.s2]
