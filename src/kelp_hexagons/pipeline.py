@@ -9,8 +9,9 @@ Pipeline
    338 of a 5 km2 S2 one and 750 of a 1 km2 Planet one. The floor is worked out
    per run from the hexagon size and the pixel size, so the same sensor swept
    across several grids is filtered equally strictly on each. ``all_hexagons``
-   skips this step and summarises the whole grid, every hexagon of it, with the
-   ones the rasters never reached reported as null rather than left out.
+   skips this step and summarises the whole grid. Either way the outputs hold
+   every hexagon, with a ``status`` saying whether it was reported, fell below
+   the floor, showed no kelp, or was never reached by the rasters.
 4. Screen each hexagon-year on observation coverage (see :mod:`passfail`).
 5. Sum the annual rasters per hexagon, scale to square metres, null out failures.
 6. Write the CSVs and the joined hexagon layer.
@@ -73,6 +74,13 @@ ANNUAL_COLUMN_PREFIX = "nKelp_Sum_"
 PEAK_COLUMN_PREFIX = "nKelp_Peak_"
 PEAK_WHICH_COLUMN_PREFIX = "peakQ_"
 DETECTED_COLUMN_PREFIX = "nKelp_Count_"
+
+#: What each hexagon's ``status`` column says about it, in the outputs. Only
+#: ``reported`` hexagons carry statistics; the rest say why they do not.
+REPORTED = "reported"
+BELOW_THRESHOLD = "below_threshold"
+NO_KELP = "no_kelp"
+NOT_OBSERVED = "not_observed"
 
 #: Name given to derived Landsat annual-maximum rasters.
 ANNUAL_MAX_TEMPLATE = "BritishColumbia_LSmerged_{year}_annual.tif"
@@ -210,6 +218,45 @@ def _settle_floor(config: SensorConfig, area_km2: float, grid: Grid) -> SensorCo
     return replace(config, min_max_kelp_count=floor)
 
 
+def _reindex(zones: Zones, max_kelp: pl.DataFrame) -> pl.DataFrame:
+    """Every hexagon in the layer, with a null ``maxKelpCount`` where it has none."""
+    if not zones.ids:
+        raise RuntimeError(
+            "The hexagon layer is empty, so there is nothing to summarise."
+        )
+    everything = pl.DataFrame({ZONE_FIELD: zones.ids}, schema={ZONE_FIELD: pl.String})
+    return everything.join(max_kelp, on=ZONE_FIELD, how="left")
+
+
+def _classify(zones: Zones, max_kelp: pl.DataFrame, floor: int | None) -> pl.DataFrame:
+    """``maxKelpCount`` and a ``status`` for every hexagon in the layer.
+
+    The outputs keep the whole grid so that a map can tell apart the hexagons
+    that were looked at and found wanting from the ones never looked at: a
+    hexagon below the floor still had kelp, one at zero had none, and one with
+    no valid pixel in any raster was never seen. With no floor (``all_hexagons``)
+    every hexagon showing kelp is reported.
+    """
+    count = pl.col("maxKelpCount")
+    reported = count > 0 if floor is None else count >= floor
+    status = (
+        pl.when(count.is_null())
+        .then(pl.lit(NOT_OBSERVED))
+        .when(count == 0)
+        .then(pl.lit(NO_KELP))
+        .when(reported)
+        .then(pl.lit(REPORTED))
+        .otherwise(pl.lit(BELOW_THRESHOLD))
+    )
+    statuses = _reindex(zones, max_kelp).with_columns(status.alias("status"))
+    tally = statuses["status"].value_counts(sort=True)
+    log.info(
+        "Hexagon status: %s",
+        ", ".join(f"{row['status']} {row['count']}" for row in tally.to_dicts()),
+    )
+    return statuses
+
+
 def _whole_grid(zones: Zones, max_kelp: pl.DataFrame) -> pl.DataFrame:
     """Every hexagon in the layer, carrying its ``maxKelpCount`` where there is one.
 
@@ -223,12 +270,7 @@ def _whole_grid(zones: Zones, max_kelp: pl.DataFrame) -> pl.DataFrame:
     hexagon that was looked at and held no kelp counts 0, while one that was
     never looked at is null - null count, null screening, null area.
     """
-    if not zones.ids:
-        raise RuntimeError(
-            "The hexagon layer is empty, so there is nothing to summarise."
-        )
-    everything = pl.DataFrame({ZONE_FIELD: zones.ids}, schema={ZONE_FIELD: pl.String})
-    summarised = everything.join(max_kelp, on=ZONE_FIELD, how="left")
+    summarised = _reindex(zones, max_kelp)
     log.info(
         "Summarising all %d hexagons; the eligibility floor is off, so hexagons "
         "with little or no kelp are kept and their coverage screening is "
@@ -338,9 +380,11 @@ def run(config: SensorConfig, options: RunOptions | None = None) -> RunResult:
             config, annual_refs, zones, eligible, pass_fail, pixel_area, options
         )
 
-    outputs = _write_outputs(config, hexagons, eligible, pass_fail, annual, options)
+    floor = None if options.all_hexagons else config.min_max_kelp_count
+    statuses = _classify(zones, max_kelp, floor)
+    outputs = _write_outputs(config, hexagons, statuses, pass_fail, annual, options)
     if by_quarter is not None and peak is not None and detected is not None:
-        outputs += _write_landsat_extras(config, eligible, by_quarter, peak, detected)
+        outputs += _write_landsat_extras(config, statuses, by_quarter, peak, detected)
 
     log.info(
         "Finished %s in %.1f s; wrote %s",
@@ -915,7 +959,7 @@ def _pivot_years(table: pl.DataFrame, values: str, prefix: str = "") -> pl.DataF
 def _write_outputs(
     config: SensorConfig,
     hexagons: gpd.GeoDataFrame,
-    eligible: pl.DataFrame,
+    statuses: pl.DataFrame,
     pass_fail: pl.DataFrame,
     annual: pl.DataFrame,
     options: RunOptions,
@@ -923,25 +967,24 @@ def _write_outputs(
     annual_wide = _pivot_years(annual, "kelp_area_m2", ANNUAL_COLUMN_PREFIX)
     pass_fail_wide = _pivot_years(pass_fail, "passed")
 
-    # A hexagon with nothing to report - no annual raster reached it, or no year
-    # of it survived screening - still belongs in the tables, as a row of nulls.
-    # The layer below already reads that way, since it is joined on left, and the
-    # CSVs describe the same hexagons as the layer.
-    summarised = eligible.select(ZONE_FIELD)
+    # Every hexagon in the layer gets a row in every output, so the map can show
+    # where we looked and found too little as well as where we found kelp. Only
+    # summarised hexagons have annual or pass/fail values; the rest are nulls,
+    # with ``status`` saying why. A summarised hexagon none of whose years
+    # survived screening reads the same way, as a row of nulls.
+    summarised = statuses.select(ZONE_FIELD)
     summarised.join(annual_wide, on=ZONE_FIELD, how="left").write_csv(config.annual_csv)
     summarised.join(pass_fail_wide, on=ZONE_FIELD, how="left").write_csv(
         config.pass_fail_csv
     )
-    eligible.write_csv(config.max_kelp_csv)
+    statuses.write_csv(config.max_kelp_csv)
     outputs = [config.annual_csv, config.pass_fail_csv, config.max_kelp_csv]
 
-    keep = eligible[ZONE_FIELD].to_list()
-    selected = hexagons[hexagons[ZONE_FIELD].astype(str).isin(keep)].copy()
     # Drop any stale maxKelpCount carried in the source layer.
-    selected = selected.drop(
-        columns=[c for c in ("maxKelpCount", "SUM") if c in selected.columns]
+    selected = hexagons.drop(
+        columns=[c for c in ("maxKelpCount", "SUM", "status") if c in hexagons.columns]
     )
-    joined = attach(selected, eligible.join(annual_wide, on=ZONE_FIELD, how="left"))
+    joined = attach(selected, statuses.join(annual_wide, on=ZONE_FIELD, how="left"))
 
     for suffix in options.output_formats:
         outputs.append(write_hexagons(joined, config.output_vector_path(suffix)))
@@ -955,13 +998,17 @@ def _write_outputs(
 
 def _write_landsat_extras(
     config: SensorConfig,
-    eligible: pl.DataFrame,
+    statuses: pl.DataFrame,
     by_quarter: pl.DataFrame,
     peak: pl.DataFrame,
     detected: pl.DataFrame,
 ) -> list[Path]:
-    """Peak-quarter and unscaled annual areas, and the quarterly coverage behind them."""
-    summarised = eligible.select(ZONE_FIELD)
+    """Peak-quarter and unscaled annual areas, and the quarterly coverage behind them.
+
+    The per-year tables hold every hexagon, like the other CSVs; the quarterly
+    coverage stays long, one row per summarised hexagon-quarter.
+    """
+    summarised = statuses.select(ZONE_FIELD)
     tables = [
         (config.peak_quarter_csv, peak, "kelp_area_m2", PEAK_COLUMN_PREFIX),
         (config.peak_quarter_which_csv, peak, "quarter", PEAK_WHICH_COLUMN_PREFIX),
