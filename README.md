@@ -121,47 +121,61 @@ source share, e.g. when it is read-only), `--reuse-max-kelp-count` (take
 and `--hex-dir` (aggregate into a different hexagon layer), `--workers`,
 `--block`, `--chunk`.
 
+### Where we looked: the `status` column
+
+Every run writes every hexagon in the layer, in the CSVs and the vector layer
+alike, so a map can show where we looked for kelp and found none or too little,
+not only where we found it. Each hexagon has a `status`:
+
+| `status` | `maxKelpCount` | Meaning | Annual area |
+|---|---|---|---|
+| `reported` | ≥ the floor | Enough kelp to summarise | m², blank where the year failed screening |
+| `below_threshold` | > 0, < the floor | Too little kelp for stats (Landsat: too little clear habitat) | null |
+| `no_kelp` | `0` | The rasters covered it and never showed kelp (Sentinel-2 and Planet only) | null |
+| `not_observed` | null | No valid pixel in any raster: outside their footprint, or nodata throughout | null |
+
+`maxKelpCount` is filled in for every hexagon the rasters reached, so a
+`below_threshold` hexagon still says how much kelp it had. Zonal statistics
+report nothing for a hexagon with no valid pixel, so those hexagons would
+otherwise be dropped. Keeping them makes two sensors comparable on one grid:
+the row counts match, and where coverage differs it shows up as `not_observed`
+instead of as missing rows.
+
+For Landsat, `maxKelpCount` counts habitat, meaning pixels with a clear look in
+any quarter, not kelp. So a Landsat hexagon is never `no_kelp`.
+`below_threshold` means too little clear habitat was seen. A hexagon with enough
+habitat that never showed kelp is `reported`, at `0` m² in each year that passed
+screening. That zero is a confident observation, because the screening measured
+the year's clear looks against the habitat.
+
+For Planet and Sentinel-2, `not_observed` is read from the detection rasters,
+not from the observation counts. A pixel the detection raster stores as `0`
+rather than nodata counts as looked at, even if no image ever saw it.
+
 ### Summarising every hexagon
 
-`--all-hexagons` drops the eligibility filter, so every hexagon in the layer is
-summarised rather than only those clearing `min_max_kelp_count`:
+`--all-hexagons` drops the eligibility filter, so every hexagon the rasters
+reached is summarised, not just those clearing `min_max_kelp_count`:
 
 ```bash
 uv run kelp-hex run --sensor landsat --all-hexagons
 ```
 
-`min_max_kelp_count` is then neither read nor derived — a sensor with no count
-pinned, or a grid whose pixel size cannot supply one, runs regardless.
+`min_max_kelp_count` is then neither read nor derived, so a sensor with no count
+pinned, or a grid whose pixel size cannot supply one, runs regardless. No
+hexagon is `below_threshold`: any hexagon with kelp is `reported`.
 
 `maxKelpCount` is still counted, because it is not only the filter: the
 pass/fail screening asks what share of a hexagon's kelp pixels were observed in
 a given year, and it is `maxKelpCount` that share is measured against. So the
-flag does not make a run cheaper — the composite (or the streamed equivalent) is
-built either way — it only widens what comes out.
+flag does not make a run cheaper. The composite (or the streamed equivalent) is
+built either way; the flag only fills in statistics for more of the rows.
 
-Every hexagon means every hexagon: the outputs have one row per hexagon in the
-layer, in the CSVs and in the vector layer alike, whether or not the rasters ever
-reached it. Zonal statistics report nothing at all for a hexagon holding no valid
-pixel — outside the rasters' footprint, or nodata across the whole stack — so
-those hexagons are carried through as null rather than dropped. That is what
-makes two sensors comparable on one grid: the row counts match, and where they
-differ in coverage the difference shows up as nulls instead of missing rows.
-
-Read the extra hexagons with that in mind, because null and zero say different
-things:
-
-| `maxKelpCount` | Meaning | Annual area |
-|---|---|---|
-| `0` | The rasters covered it; it never showed kelp | `0` m² |
-| null | No raster ever saw it | null |
-
-For Sentinel-2 and Planet, a hexagon that never showed kelp has nothing for its
-coverage to fall short of, so its years pass trivially and report `0` m² of kelp.
-Landsat's `maxKelpCount` is the pixels ever seen clearly rather than those ever
-holding kelp, so for Landsat `0` cannot happen — a hexagon is either null or
-screened against its habitat like any other. That is a statement about
-a hexagon with no kelp in it, not about a year that was confidently observed to
-be empty. The usual runs exist to keep exactly those rows out.
+That includes Sentinel-2 and Planet `no_kelp` hexagons. A hexagon that never showed kelp has nothing
+for its coverage to fall short of, so its years pass trivially and report `0` m²
+of kelp. That is a statement about a hexagon with no kelp in it, not about a
+year that was confidently observed to be empty, which is why default runs leave
+those rows null.
 
 `extract-band` is available if you want the two-band merged Landsat rasters
 materialised as single-band files, as the notebook did. It is not required — the
@@ -276,7 +290,7 @@ Landsat run over the 10 km² grid writes:
 
 | File | Contents |
 |---|---|
-| `Landsat_Kelp_10km2Hex_max_kelp_count.csv` | `maxKelpCount` for the hexagons that cleared the cutoff (every hexagon under `--all-hexagons`) |
+| `Landsat_Kelp_10km2Hex_max_kelp_count.csv` | `maxKelpCount` and `status` for every hexagon (see [the `status` column](#where-we-looked-the-status-column)) |
 | `Landsat_Kelp_10km2Hex_yearly_pass_fail.csv` | 1 = year usable, 0 = screened out, one column per year |
 | `Landsat_Kelp_10km2Hex_annual_filtered.csv` | `nKelp_Sum_<year>` = kelp area in m², blank where the year failed |
 | `Landsat_Kelp_10km2Hex.gpkg` | The above joined to the hexagon geometries |

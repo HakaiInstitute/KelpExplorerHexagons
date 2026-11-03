@@ -152,7 +152,8 @@ def test_landsat_outputs_on_disk(hex_path, tmp_path, landsat_dirs):
     assert pass_fail_csv.columns == ["GRID_ID", "2015", "2016"]
 
     layer = gpd.read_file(config.output_vector_path(".gpkg"))
-    assert sorted(layer["GRID_ID"]) == ["A", "B"]
+    assert sorted(layer["GRID_ID"]) == ["A", "B", "C", "D"]
+    assert sorted(layer.loc[layer["status"] == "reported", "GRID_ID"]) == ["A", "B"]
     assert layer.crs is not None and layer.crs.to_epsg() == 3005
     assert "maxKelpCount" in layer.columns
     assert "nKelp_Sum_2015" in layer.columns
@@ -358,9 +359,97 @@ def test_all_hexagons_keeps_the_whole_grid(
 
     written = gpd.read_file(result.config.output_vector_path(".gpkg"))
     assert set(written["GRID_ID"]) == {"A", "B", "C", "D", "E"}
+    # With no floor applied, nothing is below it: C and D are reported like A
+    # and B. Landsat counts habitat, so D's 40 clear pixels make it reported at
+    # zero kelp rather than no_kelp.
+    assert dict(zip(written["GRID_ID"], written["status"])) == {
+        "A": "reported",
+        "B": "reported",
+        "C": "reported",
+        "D": "reported",
+        "E": "not_observed",
+    }
     kelp_2015 = dict(zip(written["GRID_ID"], written["nKelp_Sum_2015"]))
     assert kelp_2015["D"] == pytest.approx(0.0)
     assert kelp_2015["E"] is None or np.isnan(kelp_2015["E"])
+
+
+def test_every_hexagon_is_written_with_its_status(
+    hex_path_with_unreached, tmp_path, planet_dir
+):
+    """Hexagons that were looked at but have no stats stay in, saying why.
+
+    A and B clear the 75-pixel floor and are reported. C showed kelp, too little
+    of it; D was covered by the rasters and never showed any; E lies outside
+    them. All three are written with null statistics, so a map can tell "looked,
+    not enough" and "looked, none" from "never looked".
+    """
+    config = build_config(
+        "planet",
+        hex_path_with_unreached,
+        tmp_path,
+        quarterly_dir=str(planet_dir),
+        annual_dir=str(planet_dir),
+    )
+    result = run(config, OPTIONS)
+
+    expected = {
+        "A": "reported",
+        "B": "reported",
+        "C": "below_threshold",
+        "D": "no_kelp",
+        "E": "not_observed",
+    }
+    counts = pl.read_csv(result.config.max_kelp_csv)
+    assert dict(zip(counts["GRID_ID"], counts["status"])) == expected
+    assert dict(zip(counts["GRID_ID"], counts["maxKelpCount"]))["C"] == 50
+
+    written = gpd.read_file(result.config.output_vector_path(".gpkg"))
+    assert dict(zip(written["GRID_ID"], written["status"])) == expected
+    unreported = written[written["status"] != "reported"]
+    assert unreported[["nKelp_Sum_2018", "nKelp_Sum_2019"]].isna().all().all()
+
+    for path in (result.config.annual_csv, result.config.pass_fail_csv):
+        table = pl.read_csv(path)
+        assert set(table["GRID_ID"]) == set(expected)
+        for zone in ("C", "D", "E"):
+            row = table.filter(pl.col("GRID_ID") == zone).row(0, named=True)
+            assert all(v is None for name, v in row.items() if name != "GRID_ID")
+
+
+def test_landsat_status_is_measured_against_habitat(
+    hex_path_with_unreached, tmp_path, landsat_dirs
+):
+    """Landsat's maxKelpCount is clear habitat, so no hexagon it saw is no_kelp.
+
+    D holds no kelp but 40 clear pixels, short of the 75-pixel floor, so it is
+    below the threshold alongside C rather than reported as empty.
+    """
+    quarterly, annual = landsat_dirs
+    config = build_config(
+        "landsat",
+        hex_path_with_unreached,
+        tmp_path,
+        quarterly_dir=str(quarterly),
+        annual_dir=str(annual),
+        min_max_kelp_count=75,
+    )
+    result = run(config, OPTIONS)
+
+    counts = pl.read_csv(result.config.max_kelp_csv)
+    assert dict(zip(counts["GRID_ID"], counts["status"])) == {
+        "A": "reported",
+        "B": "reported",
+        "C": "below_threshold",
+        "D": "below_threshold",
+        "E": "not_observed",
+    }
+    for path in (
+        result.config.peak_quarter_csv,
+        result.config.peak_quarter_which_csv,
+        result.config.detected_count_csv,
+    ):
+        assert set(pl.read_csv(path)["GRID_ID"]) == {"A", "B", "C", "D", "E"}
 
 
 def test_all_hexagons_needs_no_floor_at_all(hex_path, tmp_path, landsat_dirs, caplog):
@@ -454,9 +543,12 @@ def test_landsat_peak_quarter_and_detected_count(hex_path, tmp_path, landsat_per
         "GRID_ID",
         "nKelp_Peak_2015",
     ]
+    # Every hexagon has a row; only the summarised ones have a peak quarter.
     assert pl.read_csv(config.peak_quarter_which_csv)["peakQ_2015"].to_list() == [
         "Q2",
         "Q3",
+        None,
+        None,
     ]
     coverage = pl.read_csv(config.quarterly_coverage_csv)
     a_q4 = coverage.filter((pl.col("GRID_ID") == "A") & (pl.col("quarter") == "Q4"))
