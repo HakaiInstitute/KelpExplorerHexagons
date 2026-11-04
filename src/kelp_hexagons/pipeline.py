@@ -355,6 +355,8 @@ def run(config: SensorConfig, options: RunOptions | None = None) -> RunResult:
     max_kelp = _max_kelp_count(
         config, hexagons, quarterly, grid, mean_raster, zones, options
     )
+    if config.presence_from_detections and not options.reuse_max_kelp_count:
+        max_kelp = _count_observed_as_empty(config, zones, grid, max_kelp, options)
     eligible = _eligible_hexagons(config, zones, max_kelp, options)
 
     annual_refs = _annual_rasters(config, quarterly, options)
@@ -787,6 +789,66 @@ def _detected_area(
     )
 
 
+def _observation_rasters(config: SensorConfig) -> list[Path]:
+    """The companion observation-count rasters of a detections sensor."""
+    directory = config.observations_dir
+    if directory is None:
+        raise ValueError(
+            f"[{config.name}] presence_from_detections is set but observations_dir "
+            f"is not configured."
+        )
+    paths = config.list_rasters(directory, config.observations_pattern)
+    if not paths:
+        raise FileNotFoundError(
+            f"No observation rasters matching "
+            f"{config.observations_pattern or '*.tif'} in {directory}"
+        )
+    return paths
+
+
+def _count_observed_as_empty(
+    config: SensorConfig,
+    zones: Zones,
+    grid: Grid,
+    max_kelp: pl.DataFrame,
+    options: RunOptions,
+) -> pl.DataFrame:
+    """Give hexagons that were looked at but never detected a count of zero.
+
+    The detections rasters store "no detections" as 0, which is also their
+    nodata value, so a pixel that was looked at and held no kelp is masked out
+    exactly like one that was never imaged. A hexagon with no detection anywhere
+    therefore drops out of ``max_kelp`` altogether and would be reported as never
+    observed - across most of the coast, since kelp is the exception. Whether a
+    hexagon was looked at is a question for the observation rasters instead: one
+    holding a pixel seen ``min_observations`` times in any year was observed,
+    and without a qualifying detection its count is 0, not null.
+    """
+    log.info(
+        "Counting pixels observed >= %d times in any year", config.min_observations
+    )
+    stats = zonal.zonal_presence_stats(
+        _observation_rasters(config),
+        zones,
+        grid,
+        threshold=config.min_observations,
+        force_nodata=config.force_nodata,
+        preferred_band=config.preferred_band,
+        block=options.block,
+        batch=options.batch,
+        workers=options.workers,
+    )
+    observed = stats.filter(pl.col("sum") > 0).select(ZONE_FIELD)
+    unseen = observed.join(max_kelp, on=ZONE_FIELD, how="anti")
+    log.info(
+        "%d hexagons were observed without a single detection; counting them as 0",
+        unseen.height,
+    )
+    return pl.concat(
+        [max_kelp, unseen.with_columns(pl.lit(0, dtype=pl.Int64).alias("maxKelpCount"))]
+    )
+
+
 def _observation_screening(
     config: SensorConfig,
     zones: Zones,
@@ -802,21 +864,12 @@ def _observation_screening(
 
     Rasters sharing a year are summed, so regional tiles aggregate correctly.
     """
-    directory = config.observations_dir
-    if directory is None:
-        raise ValueError(
-            f"[{config.name}] presence_from_detections is set but observations_dir "
-            f"is not configured."
-        )
-    paths = config.list_rasters(directory, config.observations_pattern)
-    if not paths:
-        raise FileNotFoundError(
-            f"No observation rasters matching "
-            f"{config.observations_pattern or '*.tif'} in {directory}"
-        )
+    paths = _observation_rasters(config)
     refs = rasters.label_by_year(paths)
     if not refs:
-        raise ValueError(f"Could not parse a year from any file name in {directory}")
+        raise ValueError(
+            f"Could not parse a year from any file name in {config.observations_dir}"
+        )
     log.info("Observation rasters: %d files", len(refs))
 
     frames = []

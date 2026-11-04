@@ -148,9 +148,13 @@ habitat that never showed kelp is `reported`, at `0` m² in each year that passe
 screening. That zero is a confident observation, because the screening measured
 the year's clear looks against the habitat.
 
-For Planet and Sentinel-2, `not_observed` is read from the detection rasters,
-not from the observation counts. A pixel the detection raster stores as `0`
-rather than nodata counts as looked at, even if no image ever saw it.
+For Planet and Sentinel-2, whether a hexagon was looked at comes from the
+observation counts, not the detection rasters. The detection rasters use `0` as
+nodata, so a pixel that was seen and never detected is indistinguishable there
+from one that was never imaged. A hexagon is therefore `no_kelp` when at least
+one of its pixels was observed `min_observations` times in some year but none
+reached `min_detections`, and `not_observed` only when no pixel was seen that
+often. This costs one extra pass over the observation stack.
 
 ### Summarising every hexagon
 
