@@ -691,7 +691,7 @@ def s2_dir(tmp_path, base_detections) -> Path:
         observations = looks.copy()
         if year == 2019:
             rows, cols = ZONE_SLICES["B"]
-            detections[rows.start : rows.start + 9, cols] = -9999
+            detections[rows.start : rows.start + 9, cols] = 0
             # One look is too few to ever reach three detections, so those
             # pixels are missing data rather than "observed, no kelp".
             observations[rows.start : rows.start + 9, cols] = 1
@@ -702,8 +702,8 @@ def s2_dir(tmp_path, base_detections) -> Path:
             write_raster(
                 directory / f"{year}q3_BC_s2l2a_{kind}_cog.tif",
                 values,
-                nodata=-9999.0,
-                dtype="int16",
+                nodata=0,
+                dtype="uint16",
             )
     return directory
 
@@ -822,7 +822,9 @@ def write_planet_pair(
     """Write one region-year's detection and observation rasters.
 
     Names follow the real products: ``2024q3_North_Coast_kelp_detections_cog.tif``
-    and ``2024q3_Haida_Gwaii_observations_cog.tif``.
+    and ``2024q3_Haida_Gwaii_observations_cog.tif``, and encoded like them too:
+    unsigned counts whose nodata is 0, so "looked, never detected" and "never
+    looked" are both nodata in the detections raster.
     """
     transform = Affine(RES, 0.0, ORIGIN_X + cols.start * RES, 0.0, -RES, ORIGIN_Y)
     for kind, values in (
@@ -832,8 +834,8 @@ def write_planet_pair(
         write_raster(
             directory / f"{year}q3_{region}_{kind}_cog.tif",
             values,
-            nodata=-9999.0,
-            dtype="int16",
+            nodata=0,
+            dtype="uint16",
             transform=transform,
         )
 
@@ -856,7 +858,7 @@ def planet_dir(tmp_path, base_detections) -> Path:
             detections = base_detections[:, cols].copy()
             observations = looks[:, cols].copy()
             if year == 2019 and region == "Haida_Gwaii":
-                detections[:9, :] = -9999
+                detections[:9, :] = 0
                 # One look is too few to ever reach three detections, so these
                 # pixels are missing data rather than "observed, no kelp".
                 observations[:9, :] = 1
