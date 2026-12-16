@@ -8,6 +8,7 @@ from kelp_hexagons.rasters import (
     group_by_year,
     label_by_quarter,
     list_rasters,
+    pair_observations,
 )
 
 
@@ -98,3 +99,23 @@ def test_group_by_year_skips_unparseable_names(tmp_path):
     grouped = group_by_year(label_by_quarter(list_rasters(tmp_path)))
     assert {year: len(refs) for year, refs in grouped.items()} == {2015: 2, 2016: 1}
     assert [ref.quarter for ref in grouped[2015]] == ["Q1", "Q3"]
+
+
+def test_detections_pair_with_the_observations_of_the_same_region_and_year(tmp_path):
+    names = {
+        kind: [
+            tmp_path / f"{year}q3_{region}_{kind}_cog.tif"
+            for year in (2023, 2024)
+            for region in ("North_Coast", "Haida_Gwaii")
+        ]
+        for kind in ("kelp_detections", "observations")
+    }
+    pairs = pair_observations(names["kelp_detections"], names["observations"][::-1])
+    assert pairs == dict(zip(names["kelp_detections"], names["observations"]))
+
+
+def test_a_detections_raster_without_observations_is_an_error(tmp_path):
+    detections = [tmp_path / "2024q3_Salish_Sea_kelp_detections_cog.tif"]
+    observations = [tmp_path / "2024q3_North_Coast_observations_cog.tif"]
+    with pytest.raises(FileNotFoundError, match="2024q3_Salish_Sea"):
+        pair_observations(detections, observations)

@@ -15,7 +15,7 @@ and **PlanetScope**.
 | Pixel values | percent cover (0-100) | detection count (integer) | detection count (integer) |
 | `maxKelpCount` counts | pixels with a clear look in any quarter | pixels detected ≥ 3 times in any year | pixels detected ≥ 3 times in any year |
 | Nodata | forced to -128 | from the file | from the file |
-| Area per unit cover | 9 m² (30 m pixel) | 100 m² per present pixel | 9 m² per present pixel |
+| Area per unit cover | 9 m² (30 m pixel) | 100 m² per present pixel | 9 m² × detections ÷ observations |
 | Quality screening | per quarter | per year, from `*observations*` | per year, from `*observations*` |
 | Annual rasters | built from the quarterly stack | same files as input | same files as input |
 
@@ -329,7 +329,9 @@ identifiable only by column order. Any other format keeps the full names.
 
 **Units.** `nKelp_Sum_<year>` is kelp area in square metres: summed pixel cover
 multiplied by the sensor's area-per-unit-cover factor. For Planet the "cover" is
-binary, so the figure is the number of present pixels × 9 m².
+each pixel's detection rate, so the figure is proxy area, the same as Landsat's
+(see below). For Sentinel-2 it is still binary: the number of present pixels ×
+100 m².
 
 For Landsat that is *detection-scaled* ("proxy") area, the method adopted for
 Kelp Explorer in December 2025: each pixel contributes 900 m² × the share of the
@@ -362,9 +364,14 @@ binary presence layer that is streamed rather than written. From it:
 
 - **`maxKelpCount`** = pixels that cleared the bar in *any* year — a pixel-wise
   OR across years, not an average, so a single good year is enough.
-- **Annual area** = pixels that cleared the bar *that* year × the pixel's own
-  area, 9 m² for Planet and 100 m² for S2. Sub-pixel cover is deliberately
-  discarded; presence is binary.
+- **Annual area**, for Planet, is proxy area: every pixel contributes
+  detections ÷ observations that year × 9 m², whether or not it reached the
+  bar. The detections raster is paired with the observations raster of the
+  same region and year, and the two must share a grid. A pixel with no looks
+  contributes nothing.
+- **Annual area**, for S2, is still pixels that cleared the bar *that* year ×
+  100 m². Sub-pixel cover is discarded, so presence is binary. Setting
+  `proxy_area = true` under `[sensors.s2]` moves it onto Planet's rule.
 - **Coverage** comes from the observations rasters: a pixel counts as observed
   only if it was looked at at least **3** times. A pixel seen fewer times could
   never reach 3 detections, so counting it would let a thin image stack read as
@@ -374,6 +381,15 @@ binary presence layer that is streamed rather than written. From it:
   one — the same 0.675% of the hexagon that Landsat's 75 represents. See
   [The eligibility floor](#the-eligibility-floor).
 
+Planet moved to proxy area in December 2026. Under the whole-pixel rule, kelp
+area grew with the number of clear looks a year happened to get: BC-wide it
+rose 44% each time the number of looks doubled, in every region. Proxy area
+cuts that to +4%. It also fits the 26 ACO surveys slightly better (Planet at
+1.9× ACO area rather than 2.2×, R² 0.76 rather than 0.73). And where Planet
+changed by at least 20%, S2 moved the same way 72% of the time rather than 60%.
+`maxKelpCount`, eligibility and the coverage screening still use the
+detection and observation thresholds below.
+
 These thresholds live per sensor in `sensors.toml`:
 
 ```toml
@@ -381,6 +397,7 @@ These thresholds live per sensor in `sensors.toml`:
 min_detections = 3         # optional, defaults to 3
 min_observations = 3       # optional, defaults to 3
 observations_dir = "..."   # defaults to the annual dir
+proxy_area = true          # Planet's default; false counts whole pixels
 ```
 
 The two S2 thresholds are carried over from Planet rather than derived for

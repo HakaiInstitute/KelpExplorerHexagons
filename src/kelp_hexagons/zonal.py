@@ -250,6 +250,74 @@ def zonal_stats(
     return _reduce_to_frame(tasks, zones, workers)
 
 
+def zonal_rate_stats(
+    detections_path: Path,
+    observations_path: Path,
+    zones: Zones,
+    *,
+    preferred_band: str | None = None,
+    block: int = DEFAULT_BLOCK,
+    batch: int = DEFAULT_BATCH,
+    workers: int | None = None,
+) -> pl.DataFrame:
+    """Per-zone ``count`` and ``sum`` of each pixel's detection rate.
+
+    The rate is detections / observations, pixel by pixel, over one detections
+    raster and its companion observations raster - the share of a pixel's clear
+    looks that saw kelp, which times the pixel's area is its proxy area.
+    ``count`` is the number of pixels looked at least once.
+
+    The detections rasters store "no detections" as their nodata value, so a
+    detections nodata pixel under a valid observation counts as rate 0. A pixel
+    with no valid observation is skipped, whatever its detections say.
+
+    The two rasters must share a grid, as the Planet and Sentinel-2 products do;
+    anything else is refused rather than resampled.
+    """
+    detections_path = Path(detections_path)
+    observations_path = Path(observations_path)
+    with (
+        rasterio.open(detections_path) as det,
+        rasterio.open(observations_path) as obs,
+    ):
+        if (det.width, det.height, det.transform, det.crs) != (
+            obs.width,
+            obs.height,
+            obs.transform,
+            obs.crs,
+        ):
+            raise ValueError(
+                f"{detections_path.name} and {observations_path.name} are not on "
+                f"the same grid; a detection rate needs them pixel-aligned"
+            )
+        det_band = select_band(det, preferred_band)
+        obs_band = select_band(obs, preferred_band)
+        det_nodata = det.nodata
+        obs_nodata = obs.nodata
+        geometries, tree = zones.for_crs(det.crs)
+        transform = det.transform
+        tiles = list(_tiles(det.width, det.height, block))
+        candidates = _candidates_per_tile(tiles, transform, tree)
+
+    jobs = [(tiles[i], idx) for i, idx in candidates.items()]
+    if not jobs:
+        log.warning("%s does not intersect any hexagon", detections_path.name)
+        return _empty_frame(zones)
+
+    tasks = [
+        delayed(_accumulate_rate)(
+            (detections_path, det_band, det_nodata),
+            (observations_path, obs_band, obs_nodata),
+            geometries,
+            len(zones),
+            transform,
+            chunk,
+        )
+        for chunk in _batches(jobs, batch)
+    ]
+    return _reduce_to_frame(tasks, zones, workers)
+
+
 def _empty_frame(zones: Zones) -> pl.DataFrame:
     return pl.DataFrame(
         schema={zones.id_field: pl.String, "count": pl.Int64, "sum": pl.Float64}
@@ -362,6 +430,46 @@ def _accumulate(
                 continue
 
             _tally(counts, sums, zone_ids[valid], values[valid], value_fn)
+
+    return counts, sums
+
+
+def _accumulate_rate(
+    detections: tuple[Path, int, float | None],
+    observations: tuple[Path, int, float | None],
+    geometries: np.ndarray,
+    n_zones: int,
+    transform,
+    jobs: Sequence[tuple[Window, np.ndarray]],
+) -> tuple[np.ndarray, np.ndarray]:
+    """Accumulate detections / observations per zone for a batch of tiles."""
+    counts = np.zeros(n_zones + 1, dtype=np.int64)
+    sums = np.zeros(n_zones + 1, dtype=np.float64)
+    det_path, det_band, det_nodata = detections
+    obs_path, obs_band, obs_nodata = observations
+
+    with rasterio.open(det_path) as det_src, rasterio.open(obs_path) as obs_src:
+        for window, zone_indices in jobs:
+            zone_ids = _rasterize_zones(geometries, zone_indices, window, transform)
+            in_zone = zone_ids > 0
+            if not in_zone.any():
+                continue
+
+            looks = obs_src.read(obs_band, window=window).astype("float64")
+            looked = in_zone & np.isfinite(looks) & (looks > 0)
+            if obs_nodata is not None:
+                looked &= looks != obs_nodata
+            if not looked.any():
+                continue
+
+            hits = det_src.read(det_band, window=window).astype("float64")
+            no_hits = ~np.isfinite(hits)
+            if det_nodata is not None:
+                no_hits |= hits == det_nodata
+            hits[no_hits] = 0.0
+
+            rate = hits[looked] / looks[looked]
+            _tally(counts, sums, zone_ids[looked], rate, None)
 
     return counts, sums
 

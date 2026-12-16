@@ -110,6 +110,23 @@ def test_planet_reads_detections_and_observations(config_file, tmp_path):
     assert config.min_observations == 3
 
 
+def test_planet_reports_proxy_area_and_s2_does_not_yet(config_file):
+    assert load_config("planet", config_file).proxy_area is True
+    assert load_config("s2", config_file).proxy_area is False
+    assert load_config("landsat", config_file).proxy_area is False
+    s2 = load_config("s2", config_file, overrides={"proxy_area": True})
+    assert s2.proxy_area is True
+
+
+def test_proxy_area_needs_detection_rasters(config_file):
+    with pytest.raises(ValueError, match="presence_from_detections"):
+        load_config(
+            "s2",
+            config_file,
+            overrides={"proxy_area": True, "presence_from_detections": False},
+        )
+
+
 def test_first_year_defaults_to_every_year(config_file):
     assert load_config("planet", config_file).first_year is None
     config = load_config("planet", config_file, overrides={"first_year": "1984"})
@@ -126,15 +143,15 @@ def test_planet_thresholds_can_be_overridden(config_file):
 PIXEL_METRES = {"landsat": 30.0, "s2": 10.0, "planet": 3.0}
 
 #: The floor each shipped sensor works out for the grid it is pointed at.
-SHIPPED_FLOORS = {"landsat": 75, "s2": 135, "planet": 375}
+SHIPPED_FLOORS = {"landsat": 75, "s2": 135, "planet": 750}
 
 
 def test_the_shipped_floors_are_the_notebook_share_of_each_grid():
-    """0.675% of each sensor's own grid: 75 Landsat, 135 S2, 375 Planet.
+    """0.675% of each sensor's own grid: 75 Landsat, 135 S2, 750 Planet.
 
     75 px of the 11,111 in a 10 km2 hexagon at 30 m is where the figure comes
-    from; the same share of 20,000 px (S2 2 km2 / 10 m) is 135, and of 55,556
-    px (Planet 0.5 km2 / 3 m) is 375. Read off each sensor's *own* hex_file, so
+    from; the same share of 20,000 px (S2 2 km2 / 10 m) is 135, and of 111,111
+    px (Planet 1 km2 / 3 m) is 750. Read off each sensor's *own* hex_file, so
     the arithmetic is checked rather than the constants being restated - and
     a change to a shipped hex_file has to update these numbers with it.
     """

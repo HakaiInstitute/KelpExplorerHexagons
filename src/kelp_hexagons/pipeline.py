@@ -28,9 +28,11 @@ Planet takes a different route through steps 1, 2 and 5. Its rasters are integer
 detection counts, so kelp presence is a threshold rather than a composite: a
 pixel holds kelp in a given year when it was detected at least
 ``min_detections`` times. There is no mean composite; ``maxKelpCount`` is the
-count of pixels that cleared that bar in *any* year, the annual figure is the
-count that cleared it that year (each present pixel contributing a whole pixel
-of area), and coverage comes from companion observation-count rasters.
+count of pixels that cleared that bar in *any* year, and coverage comes from
+companion observation-count rasters. Its annual figure is proxy area, as for
+Landsat: each pixel's detections that year over its observations, times 9 m2.
+Sentinel-2 takes the same route but still counts each pixel that cleared the
+bar that year as a whole pixel, until ``proxy_area`` is switched on for it.
 """
 
 import logging
@@ -915,14 +917,24 @@ def _annual_sums(
     Rasters sharing a year are summed together, so a sensor tiled into regional
     products aggregates correctly across tiles.
 
-    For Planet the per-hexagon total is a count of present pixels rather than a
-    sum of fractional cover, so each present pixel contributes a whole pixel of
-    area; ``px_scaling_factor`` converts either to square metres.
+    A detections sensor totals one of two things per hexagon. With
+    ``proxy_area`` (Planet), the detection rate - each pixel's detections over
+    its observations that year, read from the paired observations raster - so a
+    pixel contributes the share of its clear looks that saw kelp. Without it
+    (Sentinel-2 for now), the count of pixels detected ``min_detections`` times,
+    each a whole pixel. ``px_scaling_factor`` converts any of these to m2.
     """
     value_fn = (
         zonal.at_least(config.min_detections)
         if config.presence_from_detections
         else None
+    )
+    partners = (
+        rasters.pair_observations(
+            [ref.path for ref in annual_refs], _observation_rasters(config)
+        )
+        if config.proxy_area
+        else {}
     )
 
     # force_nodata describes the *source* rasters. Landsat's annual maxima are
@@ -935,16 +947,27 @@ def _annual_sums(
     frames = []
     for index, ref in enumerate(annual_refs, start=1):
         log.info("[%d/%d] annual %s", index, len(annual_refs), ref.path.name)
-        stats = zonal.zonal_stats(
-            ref.path,
-            zones,
-            value_fn=value_fn,
-            force_nodata=annual_nodata,
-            preferred_band=config.preferred_band,
-            block=options.block,
-            batch=options.batch,
-            workers=options.workers,
-        )
+        if config.proxy_area:
+            stats = zonal.zonal_rate_stats(
+                ref.path,
+                partners[ref.path],
+                zones,
+                preferred_band=config.preferred_band,
+                block=options.block,
+                batch=options.batch,
+                workers=options.workers,
+            )
+        else:
+            stats = zonal.zonal_stats(
+                ref.path,
+                zones,
+                value_fn=value_fn,
+                force_nodata=annual_nodata,
+                preferred_band=config.preferred_band,
+                block=options.block,
+                batch=options.batch,
+                workers=options.workers,
+            )
         frames.append(
             stats.select(
                 pl.col(ZONE_FIELD),

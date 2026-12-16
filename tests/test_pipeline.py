@@ -888,11 +888,14 @@ def test_planet_end_to_end(hex_path, tmp_path, planet_dir):
         ("B", 2019): 0,  # too few looks over Haida Gwaii
     }
 
-    # Presence is binary: each qualifying pixel contributes a whole 9 m2.
+    # Proxy area: each pixel contributes detections / looks x 9 m2. Every pixel
+    # was looked at 5 times; A's were detected all 5, B's 80 pixels 3 times and
+    # its 20 others twice - below the presence bar, but still kelp some of the
+    # time, so they count for their share.
     areas = annual_lookup(result.annual)
     assert areas[("A", 2018)] == pytest.approx(100 * 9)
     assert areas[("A", 2019)] == pytest.approx(100 * 9)
-    assert areas[("B", 2018)] == pytest.approx(80 * 9)
+    assert areas[("B", 2018)] == pytest.approx((80 * 3 / 5 + 20 * 2 / 5) * 9)
     assert areas[("B", 2019)] is None
 
 
@@ -912,7 +915,12 @@ def test_planet_never_writes_a_mean_composite(hex_path, tmp_path, planet_dir):
 
 
 def test_planet_detection_threshold_is_configurable(hex_path, tmp_path, planet_dir):
-    """Lowering the bar to two detections brings zone B's extra pixels in."""
+    """Lowering the bar to two detections brings zone B's extra pixels in.
+
+    Run with proxy_area off - the route Sentinel-2 still takes - where the bar
+    decides the annual area as well as maxKelpCount: every pixel that reaches it
+    counts as a whole 9 m2.
+    """
     config = build_config(
         "planet",
         hex_path,
@@ -920,6 +928,7 @@ def test_planet_detection_threshold_is_configurable(hex_path, tmp_path, planet_d
         quarterly_dir=str(planet_dir),
         annual_dir=str(planet_dir),
         min_detections=2,
+        proxy_area=False,
     )
     result = run(config, OPTIONS)
 

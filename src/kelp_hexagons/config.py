@@ -95,6 +95,12 @@ class SensorDefaults:
     #: raster of the stack - the habitat the coverage screening is measured
     #: against - rather than the pixels whose mean cover is above zero.
     max_kelp_from_footprint: bool = False
+    #: Report annual area as detection-scaled ("proxy") area: each pixel
+    #: contributes its detections / observations that year times its area,
+    #: rather than a whole pixel once it reaches :data:`MIN_DETECTIONS`. Only
+    #: meaningful with ``presence_from_detections``; ``maxKelpCount`` and the
+    #: coverage screening keep the detection threshold either way.
+    proxy_area: bool = False
 
 
 SENSOR_DEFAULTS: dict[str, SensorDefaults] = {
@@ -138,7 +144,7 @@ SENSOR_DEFAULTS: dict[str, SensorDefaults] = {
         hex_file="BC_Hex_1km2_PotentialKelpArea.fgb",
         file_pattern="*detections*",
         force_nodata=None,
-        px_scaling_factor=9,  # 3 m pixel = 9 m^2 per present pixel
+        px_scaling_factor=9,  # 3 m pixel = 9 m^2 at a detection rate of 1
         composite_scale=1.0,  # detections are counts, not fractions
         quarterly_pass_fail=False,
         derive_annual_max=False,
@@ -146,6 +152,10 @@ SENSOR_DEFAULTS: dict[str, SensorDefaults] = {
         annual_subdir="",  # Planet reuses the same rasters as annual inputs
         presence_from_detections=True,
         observations_pattern="*observations*",
+        # Counting a pixel whole once it reached 3 detections made area grow
+        # with the number of clear looks a year happened to get (+44% per
+        # doubling, BC-wide); scaling by the detection rate removes most of it.
+        proxy_area=True,
     ),
 }
 
@@ -184,6 +194,7 @@ class SensorConfig:
     min_detections: int = MIN_DETECTIONS
     min_observations: int = MIN_OBSERVATIONS
     max_kelp_from_footprint: bool = False
+    proxy_area: bool = False
     #: Inclusive range of years read; rasters dated outside it are ignored
     #: everywhere, including in ``maxKelpCount``. ``None`` leaves that end open.
     first_year: int | None = None
@@ -478,6 +489,13 @@ def load_config(
         else (annual_dir if presence_from_detections else None)
     )
 
+    proxy_area = bool(pick("proxy_area", defaults.proxy_area))
+    if proxy_area and not presence_from_detections:
+        raise ValueError(
+            f"[{key}] proxy_area needs presence_from_detections: the detection "
+            f"rate is read from the detections and observations rasters."
+        )
+
     return SensorConfig(
         name=key,
         hex_path=hex_path,
@@ -506,6 +524,7 @@ def load_config(
         max_kelp_from_footprint=bool(
             pick("max_kelp_from_footprint", defaults.max_kelp_from_footprint)
         ),
+        proxy_area=proxy_area,
         first_year=_optional_int(pick("first_year")),
         last_year=_optional_int(pick("last_year")),
         min_max_kelp_count=(

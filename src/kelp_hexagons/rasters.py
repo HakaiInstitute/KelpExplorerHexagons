@@ -148,3 +148,42 @@ def effective_nodata(
     the same effect without mutating the source files.
     """
     return force_nodata if force_nodata is not None else dataset.nodata
+
+
+#: The token that tells a detections raster from its observations companion:
+#: ``2024q3_North_Coast_kelp_detections_cog.tif`` and
+#: ``2024q3_North_Coast_observations_cog.tif`` for Planet,
+#: ``2024q3_BC_s2l2a_kelp_detections_cog.tif`` and ``..._observations_cog.tif``
+#: for Sentinel-2.
+_PAIR_TOKEN = re.compile(r"(kelp_)?detections|observations", re.IGNORECASE)
+
+
+def pair_key(path: Path) -> str:
+    """A raster's name with its detections/observations token taken out."""
+    return _PAIR_TOKEN.sub("", Path(path).name).lower()
+
+
+def pair_observations(
+    detections: list[Path], observations: list[Path]
+) -> dict[Path, Path]:
+    """Map each detections raster to the observations raster of the same scene.
+
+    Pairs are matched on the name with the detections/observations token
+    removed, so region and year have to agree. A detections raster with no
+    partner is an error: its detection rate cannot be worked out, and leaving it
+    out would silently drop a region from that year's area.
+    """
+    by_key = {pair_key(path): path for path in observations}
+    pairs = {}
+    missing = []
+    for path in detections:
+        partner = by_key.get(pair_key(path))
+        if partner is None:
+            missing.append(path.name)
+        else:
+            pairs[path] = partner
+    if missing:
+        raise FileNotFoundError(
+            "No observations raster pairs with " + ", ".join(sorted(missing))
+        )
+    return pairs

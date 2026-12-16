@@ -525,3 +525,69 @@ def test_stack_stats_stay_inside_a_tight_descriptor_limit(
         watcher.join(timeout=2)
 
     assert peak - baseline <= budget
+
+
+# --- Detection rate --------------------------------------------------------
+
+
+def _rate_pair(tmp_path, detections, observations, **kwargs):
+    det = write_raster(
+        tmp_path / "2024q3_R_kelp_detections_cog.tif",
+        detections,
+        nodata=0,
+        dtype="uint16",
+    )
+    obs = write_raster(
+        tmp_path / "2024q3_R_observations_cog.tif",
+        observations,
+        nodata=0,
+        dtype="uint16",
+        **kwargs,
+    )
+    return det, obs
+
+
+def test_rate_stats_sum_each_pixels_share_of_its_looks(tmp_path, hex_path):
+    """Detections / observations per pixel, summed per zone.
+
+    A: 100 pixels, 4 looks, 1 detection          -> 100 x 0.25 = 25
+    B: 100 pixels, 4 looks, no detection (nodata) -> 0, but all 100 counted
+    C: 100 pixels never looked at, "detected" 2   -> skipped, not a division by 0
+    D: 50 pixels, 2 looks, 2 detections; 50 unseen -> 50 x 1 = 50
+    """
+    detections = np.zeros((SIZE, SIZE), dtype=np.uint16)
+    observations = np.zeros((SIZE, SIZE), dtype=np.uint16)
+    rows, cols = ZONE_SLICES["A"]
+    detections[rows, cols] = 1
+    observations[rows, cols] = 4
+    rows, cols = ZONE_SLICES["B"]
+    observations[rows, cols] = 4
+    rows, cols = ZONE_SLICES["C"]
+    detections[rows, cols] = 2
+    rows, cols = ZONE_SLICES["D"]
+    detections[rows.start : rows.start + 5, cols] = 2
+    observations[rows.start : rows.start + 5, cols] = 2
+    det, obs = _rate_pair(tmp_path, detections, observations)
+
+    zones = to_zones(read_hexagons(hex_path))
+    stats = zonal.zonal_rate_stats(det, obs, zones, block=4, batch=1)
+
+    rows = {row["GRID_ID"]: (row["count"], row["sum"]) for row in stats.to_dicts()}
+    assert rows == {
+        "A": (100, pytest.approx(25.0)),
+        "B": (100, pytest.approx(0.0)),
+        "D": (50, pytest.approx(50.0)),
+    }
+
+
+def test_rate_stats_refuse_rasters_off_each_others_grid(tmp_path, hex_path):
+    from affine import Affine
+    from conftest import ORIGIN_X, ORIGIN_Y, RES
+
+    values = np.ones((SIZE, SIZE), dtype=np.uint16)
+    shifted = Affine(RES, 0.0, ORIGIN_X + RES, 0.0, -RES, ORIGIN_Y)
+    det, obs = _rate_pair(tmp_path, values, values, transform=shifted)
+
+    zones = to_zones(read_hexagons(hex_path))
+    with pytest.raises(ValueError, match="same grid"):
+        zonal.zonal_rate_stats(det, obs, zones)

@@ -16,8 +16,11 @@
 5. Annual kelp area + quality filter
    For each year:
 
-Kelp area = (number of pixels detected ≥ 3 times that year) × 9m². Presence is binary, so a qualifying pixel
-contributes a whole 9m² regardless of how much of it was actually covered.
+Kelp area = Σ (detections ÷ observations that year) × 9m², over every pixel looked at, the "proxy area" Landsat
+already reports. Each detections raster is paired with the observations raster of the same region and year. A pixel
+detected in 3 of 6 looks contributes 4.5m², whether or not it reached the 3-detection bar. That bar now only decides
+`maxKelpCount`. Counting a qualifying pixel as a whole 9m² instead made area rise with the number of clear looks
+(+44% per doubling BC-wide, against +4% for proxy area). `proxy_area = false` restores the whole-pixel rule.
 Coverage comes from the observations rasters: a pixel counts as observed only if it was looked at at least 3 times. A
 pixel seen fewer times could never reach 3 detections, so counting it would let a thin image stack read as
 "looked at, no kelp" rather than as missing data.
