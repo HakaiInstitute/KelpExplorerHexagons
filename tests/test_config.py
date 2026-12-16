@@ -1,11 +1,15 @@
 """Sensor configuration: defaults, TOML resolution and override precedence."""
 
-import re
 from pathlib import Path
 
 import pytest
 
-from kelp_hexagons.config import load_config, load_paths, sensor_names
+from kelp_hexagons.config import (
+    hex_size_from_name,
+    load_config,
+    load_paths,
+    sensor_names,
+)
 
 TOML = """
 [defaults]
@@ -122,16 +126,17 @@ def test_planet_thresholds_can_be_overridden(config_file):
 PIXEL_METRES = {"landsat": 30.0, "s2": 10.0, "planet": 3.0}
 
 #: The floor each shipped sensor works out for the grid it is pointed at.
-SHIPPED_FLOORS = {"landsat": 75, "s2": 338, "planet": 750}
+SHIPPED_FLOORS = {"landsat": 75, "s2": 135, "planet": 375}
 
 
-def test_the_shipped_floors_are_the_numbers_the_notebook_worked_at():
-    """0.675% of each sensor's own grid: 75 Landsat, 338 S2, 750 Planet.
+def test_the_shipped_floors_are_the_notebook_share_of_each_grid():
+    """0.675% of each sensor's own grid: 75 Landsat, 135 S2, 375 Planet.
 
     75 px of the 11,111 in a 10 km2 hexagon at 30 m is where the figure comes
-    from; the same share of 50,000 px (S2 5 km2 / 10 m) is 338, and of 111,111
-    px (Planet 1 km2 / 3 m) is 750. Read off each sensor's *own* hex_file, so
-    the arithmetic is checked rather than the constants being restated.
+    from; the same share of 20,000 px (S2 2 km2 / 10 m) is 135, and of 55,556
+    px (Planet 0.5 km2 / 3 m) is 375. Read off each sensor's *own* hex_file, so
+    the arithmetic is checked rather than the constants being restated - and
+    a change to a shipped hex_file has to update these numbers with it.
     """
     for sensor, pixel_m in PIXEL_METRES.items():
         config = load_config(sensor, SHIPPED_CONFIG)
@@ -179,9 +184,9 @@ def test_the_share_itself_can_be_changed(tmp_path):
 
 def _hexagon_area_km2(hex_path: Path) -> float:
     """The hexagon size the shipped layer is named for, e.g. 5.0 for a 5 km2 grid."""
-    match = re.search(r"(\d+(?:\.\d+)?)km2", hex_path.name)
-    assert match, f"{hex_path.name} does not say what size its hexagons are"
-    return float(match.group(1))
+    size = hex_size_from_name(hex_path)
+    assert size is not None, f"{hex_path.name} does not say what size its hexagons are"
+    return size
 
 
 def test_hex_file_is_configurable_per_sensor(tmp_path):
@@ -354,6 +359,16 @@ def test_a_fractional_hexagon_size_survives_the_label(config_file):
         "landsat", config_file, overrides={"hex_file": "BC_Hex_0.5km2_Area.fgb"}
     )
     assert config.output_stem == "Landsat_Kelp_0.5km2Hex"
+
+
+def test_an_underscore_can_stand_in_for_the_decimal_point(config_file):
+    """BC_Hex_0_5km2 is a 0.5 km2 grid, not a 5 km2 one."""
+    config = load_config(
+        "planet",
+        config_file,
+        overrides={"hex_file": "BC_Hex_0_5km2_PotentialKelpArea.fgb"},
+    )
+    assert config.output_stem == "Planet_Kelp_0.5km2Hex"
 
 
 def test_a_layer_named_some_other_way_has_no_label_yet(config_file):
