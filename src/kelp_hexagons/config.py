@@ -305,7 +305,16 @@ class SensorConfig:
 
 #: Hexagon size in a layer name: the ``10km2`` of
 #: ``BC_Hex_10km2_PotentialKelpArea.fgb``, which is what ``make-grid`` writes.
-_HEX_SIZE = re.compile(r"(\d+(?:\.\d+)?)\s*km2", re.IGNORECASE)
+#: The decimal point may be an underscore, as in ``BC_Hex_0_5km2_...``: read
+#: without it, that name says 5 km2 and the outputs are labelled for a grid ten
+#: times coarser than the one they came from.
+_HEX_SIZE = re.compile(r"(\d+(?:[._]\d+)?)\s*km2", re.IGNORECASE)
+
+
+def hex_size_from_name(hex_path: Path | str) -> float | None:
+    """The hexagon size in km2 a layer's file name carries, if it carries one."""
+    match = _HEX_SIZE.search(Path(hex_path).stem)
+    return float(match.group(1).replace("_", ".")) if match else None
 
 
 def hex_label(area_km2: float) -> str:
@@ -321,8 +330,8 @@ def hex_label_from_name(hex_path: Path | str) -> str | None:
     them, and a run's outputs do not depend on what it finds inside the file.
     Layers named some other way fall back to measurement in the pipeline.
     """
-    match = _HEX_SIZE.search(Path(hex_path).stem)
-    return hex_label(float(match.group(1))) if match else None
+    size = hex_size_from_name(hex_path)
+    return None if size is None else hex_label(size)
 
 
 def _optional_int(value: Any) -> int | None:

@@ -482,14 +482,25 @@ def test_stack_stats_stay_inside_a_tight_descriptor_limit(
         for i in range(40)
     ]
 
-    peak = 0
+    # /proc counts the descriptors of the whole pytest process, including any
+    # the tests before this one left open, so measure growth from here rather
+    # than the absolute count.
+    def open_now() -> int:
+        return len(os.listdir(f"/proc/{os.getpid()}/fd"))
+
+    try:
+        baseline = open_now()
+    except OSError:  # pragma: no cover - not Linux
+        pytest.skip("needs /proc to count open files")
+
+    peak = baseline
     stop = threading.Event()
 
     def watch():
         nonlocal peak
         while not stop.is_set():
             try:
-                peak = max(peak, len(os.listdir(f"/proc/{os.getpid()}/fd")))
+                peak = max(peak, open_now())
             except OSError:  # pragma: no cover - not Linux
                 return
             stop.wait(0.01)
@@ -513,4 +524,4 @@ def test_stack_stats_stay_inside_a_tight_descriptor_limit(
         stop.set()
         watcher.join(timeout=2)
 
-    assert peak <= budget + zonal.FD_HEADROOM
+    assert peak - baseline <= budget
