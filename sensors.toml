@@ -63,9 +63,9 @@ preferred_band = "kelpPresence"
 
 [sensors.s2]
 base_dir = "/mnt/geospatial/Internal/OngoingProjects/SKeMa/quarterly_kelp_maps"
-hex_file = "BC_Hex_5km2_PotentialKelpArea.fgb"
-quarterly_dir = "/mnt/geospatial/Internal/OngoingProjects/SKeMa/quarterly_kelp_maps/v7"
-annual_dir = "/mnt/geospatial/Internal/OngoingProjects/SKeMa/quarterly_kelp_maps/v7"
+hex_file = "BC_Hex_2km2_PotentialKelpArea.fgb"
+quarterly_dir = "/mnt/geospatial/Internal/OngoingProjects/SKeMa/quarterly_kelp_maps/v7_filtered"
+annual_dir = "/mnt/geospatial/Internal/OngoingProjects/SKeMa/quarterly_kelp_maps/v7_filtered"
 # S2 is read exactly like Planet from v3 on: integer *detections* rasters
 # (2024q3_BC_s2l2a_kelp_detections_cog.tif) thresholded at min_detections, with
 # coverage from the companion *observations* rasters. There is one q3 composite
@@ -86,7 +86,7 @@ annual_dir = "/mnt/geospatial/Internal/OngoingProjects/SKeMa/quarterly_kelp_maps
 
 [sensors.planet]
 base_dir = "/mnt/geospatial/Internal/OngoingProjects/Kelp_Explorer/BC_Planet_Kelp_Datasets"
-hex_file = "BC_Hex_1km2_PotentialKelpArea.fgb"
+hex_file = "BC_Hex_0_5km2_PotentialKelpArea.fgb"
 # Planet reads integer *detections* rasters (one per region per year, e.g.
 # 2024q3_North_Coast_kelp_detections_cog.tif) and calls a pixel kelp when it was
 # detected at least min_detections times. Coverage comes from the companion
