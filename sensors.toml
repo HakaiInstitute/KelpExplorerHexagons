@@ -64,8 +64,8 @@ preferred_band = "kelpPresence"
 [sensors.s2]
 base_dir = "/mnt/geospatial/Internal/OngoingProjects/SKeMa/quarterly_kelp_maps"
 hex_file = "BC_Hex_5km2_PotentialKelpArea.fgb"
-quarterly_dir = "/mnt/geospatial/Internal/OngoingProjects/SKeMa/quarterly_kelp_maps/v6"
-annual_dir = "/mnt/geospatial/Internal/OngoingProjects/SKeMa/quarterly_kelp_maps/v6"
+quarterly_dir = "/mnt/geospatial/Internal/OngoingProjects/SKeMa/quarterly_kelp_maps/v7"
+annual_dir = "/mnt/geospatial/Internal/OngoingProjects/SKeMa/quarterly_kelp_maps/v7"
 # S2 is read exactly like Planet from v3 on: integer *detections* rasters
 # (2024q3_BC_s2l2a_kelp_detections_cog.tif) thresholded at min_detections, with
 # coverage from the companion *observations* rasters. There is one q3 composite
