@@ -82,6 +82,7 @@ annual_dir = "/mnt/geospatial/Internal/OngoingProjects/SKeMa/quarterly_kelp_maps
 # revisiting against the observation rasters rather than inheriting for good.
 # min_detections = 3
 # min_observations = 3
+proxy_area = true
 
 
 [sensors.planet]
